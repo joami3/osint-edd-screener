@@ -1,0 +1,37 @@
+# Entornos virtuales y Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Testing, linting y tipado
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secretos y configuracion local
+.env
+.env.*
+config.local.json
+config.json
+
+# Cache OSINT (puede contener PII de consultas) y salidas locales
+cache/
+edd_out/
+out/
+tmp/
+*.tmp
+*.log
+
+# Editores / SO
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
