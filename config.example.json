@@ -1,0 +1,70 @@
+{
+  "contact": "compliance@example.org",
+  "since_days": 365,
+  "max_companies": 25,
+  "max_persons": 50,
+  "timeout_seconds": 20.0,
+  "retries": 2,
+  "cache_ttl_hours": 12.0,
+  "cache_dir": "./cache",
+  "offline": false,
+  "watchlist_min_score": 80.0,
+  "watchlist_max_matches_per_entity": 10,
+  "min_records": {
+    "ofac_sdn": 5000,
+    "un_sc": 500,
+    "uk_ofsi": 1000,
+    "eu_fsf": 1000
+  },
+  "sources": {
+    "watchlists": {
+      "ofac_sdn": true,
+      "un_sc": true,
+      "uk_ofsi": true,
+      "eu_fsf": true,
+      "opensanctions": false,
+      "local_files": []
+    },
+    "news": {
+      "gdelt": true,
+      "newsapi": false,
+      "google_news_rss": false,
+      "bing_news_rss": false,
+      "custom_feeds": []
+    },
+    "registry": {
+      "gleif": true,
+      "vies": true
+    },
+    "jurisdictions": {
+      "fatf_file": "",
+      "fatf_sha256": "",
+      "eu_aml_file": "",
+      "eu_aml_sha256": "",
+      "eu_tax_file": "",
+      "eu_tax_sha256": ""
+    },
+    "debarment": {
+      "us_csl_file": "",
+      "us_csl_sha256": "",
+      "worldbank_file": "",
+      "worldbank_sha256": "",
+      "eu_edes_file": "",
+      "eu_edes_sha256": ""
+    },
+    "supervisors": {
+      "cnmv_file": "",
+      "cnmv_sha256": "",
+      "fca_file": "",
+      "fca_sha256": ""
+    },
+    "footprint": {
+      "enabled": false
+    }
+  },
+  "api_keys": {
+    "opensanctions": "",
+    "newsapi": "",
+    "us_csl": ""
+  }
+}

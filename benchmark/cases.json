@@ -1,0 +1,30 @@
+{
+  "benchmark_version": "1.0.0",
+  "description": "Casos sinteticos dificiles para entity resolution y clasificacion de medios adversos",
+  "entity_matching_cases": [
+    {"id": "EM01", "kind": "company", "query": "Acme Iberia, S.L.", "candidate": "ACME IBERIA SL", "query_country": "ES", "candidate_country": "ES", "expected_match": true, "note": "Sufijo legal y puntuacion"},
+    {"id": "EM02", "kind": "company", "query": "Grupo Solar Norte S.A.U.", "candidate": "Solar Norte Grupo", "query_country": "ES", "candidate_country": "ES", "expected_match": true, "note": "Orden invertido de tokens"},
+    {"id": "EM03", "kind": "company", "query": "Helios Logistics GmbH", "candidate": "Helios Logistcs GmbH", "query_country": "DE", "candidate_country": "DE", "expected_match": true, "note": "Errata menor"},
+    {"id": "EM04", "kind": "company", "query": "Orion Maritime B.V.", "candidate": "ORION MARITIME BV", "query_country": "NL", "candidate_country": "NL", "expected_match": true, "note": "Abreviatura con puntos"},
+    {"id": "EM05", "kind": "person", "query": "Jose Antonio Perez Lopez", "candidate": "José A. Pérez López", "query_country": "ES", "candidate_country": "ES", "expected_match": true, "note": "Diacriticos e inicial"},
+    {"id": "EM06", "kind": "person", "query": "Maria Garcia", "candidate": "Carlos Mendoza", "query_country": "ES", "candidate_country": "MX", "expected_match": false, "note": "No relacionado"},
+    {"id": "EM07", "kind": "company", "query": "Atlas", "candidate": "Atlas Corporation", "query_country": "ES", "candidate_country": "US", "expected_match": false, "note": "Token unico ambiguo"},
+    {"id": "EM08", "kind": "company", "query": "Meridian Consulting Ltd.", "candidate": "Meridian Capital Partners LLC", "query_country": "GB", "candidate_country": "US", "expected_match": false, "note": "Falso positivo cercano por primer token"},
+    {"id": "EM09", "kind": "company", "query": "Boreal Energy S.A.", "candidate": "Boreal Energy S.A.", "query_country": "ES", "candidate_country": "PA", "expected_match": true, "note": "Homonimo en distinta jurisdiccion (debe marcarse manual_review/JURISDICTION_MISMATCH)"},
+    {"id": "EM10", "kind": "person", "query": "Ivan Petrov", "candidate": "Ivan Petrovich", "query_country": "RU", "candidate_country": "RU", "expected_match": false, "note": "Apellido distinto parecido"}
+  ],
+  "adverse_media_cases": [
+    {"id": "AM01", "text": "La fiscalia abre investigacion penal por presunto blanqueo de capitales en la sociedad.", "expected_risk": true, "note": "Riesgo critico explicito"},
+    {"id": "AM02", "text": "OFAC adds Nova Trading to the SDN list for sanctions evasion.", "expected_risk": true, "note": "Sanciones EN"},
+    {"id": "AM03", "text": "El regulador impuso una multa de 2 millones de euros por incumplimiento AML.", "expected_risk": true, "note": "Multa regulatoria ES"},
+    {"id": "AM04", "text": "Company slapped with $5 million fine by SEC regulator.", "expected_risk": true, "note": "Fine contextual EN"},
+    {"id": "AM05", "text": "Bondholders warn of sovereign debt default after missed payment.", "expected_risk": true, "note": "Default financiero EN"},
+    {"id": "AM06", "text": "Suspect wanted by Interpol under red notice for arrest.", "expected_risk": true, "note": "Wanted judicial EN"},
+    {"id": "AM07", "text": "Exhibition of fine art and fine wine draws record visitors in Madrid.", "expected_risk": false, "note": "Falso positivo 'fine' inocuo"},
+    {"id": "AM08", "text": "The software enables encryption by default and updates default settings.", "expected_risk": false, "note": "Falso positivo 'default' tecnico"},
+    {"id": "AM09", "text": "The founder wanted to expand the renewable portfolio this quarter.", "expected_risk": false, "note": "Falso positivo 'wanted' inocuo"},
+    {"id": "AM10", "text": "Compliance money budgets increased across European banks.", "expected_risk": false, "note": "Regla ruidosa eliminada 'compliance money'"},
+    {"id": "AM11", "text": "The executive was acquitted and charges dropped after review.", "expected_risk": false, "note": "Exclusion por absolucion"},
+    {"id": "AM12", "text": "La empresa anuncia beneficios record y nueva planta solar en Valencia.", "expected_risk": false, "note": "Noticia positiva"}
+  ]
+}

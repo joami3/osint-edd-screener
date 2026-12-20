@@ -9,20 +9,22 @@ entidades, cribado, informes, CLI y codigos de salida.
 from __future__ import annotations
 
 import csv
-import gzip
 import hashlib
 import io
 import json
-import os
-import time
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from xml.etree.ElementTree import ParseError
 
 import pytest
 
 import kyb_edd as ke
-import kyb_preprocess as kp
+
+try:
+    import kyb_preprocess as kp  # type: ignore[import-not-found]
+except ImportError:
+    kp = None
 
 
 # ---------------------------------------------------------------------------
@@ -401,13 +403,13 @@ class TestTextUtils:
         assert ke.canonicalize_url("https://example.com/x?gclid=1&ref=r") == "https://example.com/x"
 
     @pytest.mark.parametrize("raw,expected", [
-        ("20260315T123000Z", datetime(2026, 3, 15, 12, 30, tzinfo=timezone.utc)),
-        ("2026-03-15T12:30:00Z", datetime(2026, 3, 15, 12, 30, tzinfo=timezone.utc)),
-        ("2026-03-15T14:30:00+02:00", datetime(2026, 3, 15, 12, 30, tzinfo=timezone.utc)),
-        ("2026-03-15", datetime(2026, 3, 15, tzinfo=timezone.utc)),
-        ("15/03/2026", datetime(2026, 3, 15, tzinfo=timezone.utc)),
-        ("15-03-2026", datetime(2026, 3, 15, tzinfo=timezone.utc)),
-        (1773577800, datetime(2026, 3, 15, 12, 30, tzinfo=timezone.utc)),
+        ("20260315T123000Z", datetime(2026, 3, 15, 12, 30, tzinfo=UTC)),
+        ("2026-03-15T12:30:00Z", datetime(2026, 3, 15, 12, 30, tzinfo=UTC)),
+        ("2026-03-15T14:30:00+02:00", datetime(2026, 3, 15, 12, 30, tzinfo=UTC)),
+        ("2026-03-15", datetime(2026, 3, 15, tzinfo=UTC)),
+        ("15/03/2026", datetime(2026, 3, 15, tzinfo=UTC)),
+        ("15-03-2026", datetime(2026, 3, 15, tzinfo=UTC)),
+        (1773577800, datetime(2026, 3, 15, 12, 30, tzinfo=UTC)),
     ])
     def test_parse_utc_datetime(self, raw, expected):
         assert ke.parse_utc_datetime(raw) == expected
@@ -416,13 +418,13 @@ class TestTextUtils:
         assert ke.parse_utc_datetime(None) is None
         assert ke.parse_utc_datetime("no es fecha") is None
         naive = ke.parse_utc_datetime(datetime(2026, 3, 15, 12, 30))
-        assert naive == datetime(2026, 3, 15, 12, 30, tzinfo=timezone.utc)
+        assert naive == datetime(2026, 3, 15, 12, 30, tzinfo=UTC)
         rfc = ke.parse_utc_datetime("Sun, 15 Mar 2026 12:30:00 +0100")
-        assert rfc == datetime(2026, 3, 15, 11, 30, tzinfo=timezone.utc)
+        assert rfc == datetime(2026, 3, 15, 11, 30, tzinfo=UTC)
 
     def test_sanitize_json_value(self):
         value = {"a": float("nan"), "b": [float("inf"), (1, 2)], "c": Path("x/y"),
-                 "d": datetime(2026, 1, 1, tzinfo=timezone.utc), "e": object()}
+                 "d": datetime(2026, 1, 1, tzinfo=UTC), "e": object()}
         out = ke.sanitize_json_value(value)
         assert out["a"] is None and out["b"][0] is None and out["b"][1] == [1, 2]
         assert out["c"] in ("x\\y", "x/y")
@@ -434,7 +436,7 @@ class TestTextUtils:
     def test_hash_and_iso(self):
         assert ke.sha256_text("abc") == hashlib.sha256(b"abc").hexdigest()
         assert ke.sha256_bytes(b"abc") == hashlib.sha256(b"abc").hexdigest()
-        assert ke.iso_utc(datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)) == "2026-01-02T03:04:05Z"
+        assert ke.iso_utc(datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)) == "2026-01-02T03:04:05Z"
         assert "boom" in ke.safe_error(RuntimeError("boom"))
 
 
@@ -521,8 +523,12 @@ class TestNameMatching:
 
 class TestRiskClassification:
     def test_spanish_and_english_terms(self):
-        cats = lambda t: [m["category"] for m in ke.classify_risk_text(t)]
-        sev = lambda t: ke.classify_risk_text(t)[0]["severity"]
+        def cats(t: str) -> list[str]:
+            return [m["category"] for m in ke.classify_risk_text(t)]
+
+        def sev(t: str) -> str:
+            return ke.classify_risk_text(t)[0]["severity"]
+
         assert "terrorism_financing" in cats("Financiación del terrorismo")
         assert sev("condenado por terrorismo") == "critical"
         assert "money_laundering" in cats("blanqueo de capitales")
@@ -785,7 +791,7 @@ class TestXmlAndFeeds:
         assert atom[1]["link"] == "https://atom.example.com/a2"
 
     def test_parse_feed_invalid(self):
-        with pytest.raises(Exception):
+        with pytest.raises(ParseError):
             ke.parse_feed_bytes(b"<rss><channel><item>")
 
 
@@ -877,7 +883,7 @@ class TestHttpClient:
         assert r1.ok and r1.status == 200 and r1.content == b"contenido"
         assert r1.from_cache is False and r1.stale is False and r1.fetched_at
         assert "q=acme" in r1.url
-        assert session.calls[0]["headers"]["User-Agent"].startswith("KYB-EDD/1.0")
+        assert session.calls[0]["headers"]["User-Agent"].startswith("osint-edd-screener/2.0")
         assert "contact: edd@example.org" in session.calls[0]["headers"]["User-Agent"]
         http_dir = tmp_path / "cache" / "http"
         bins = list(http_dir.glob("*.bin.gz"))
@@ -1446,8 +1452,8 @@ class TestNewsPipeline:
         cfg = _news_cfg()
         ent = {"entity_id": "C01", "kind": "company", "name": "ACME SL", "aliases": []}
         plan = ke.build_query_plan([ent], cfg)
-        since_dt = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
-        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        since_dt = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
         session = FakeSession(lambda u, h, i: FakeResponse(200, GDELT_JSON))
         statuses: list = []
         findings: list = []
@@ -1468,8 +1474,8 @@ class TestNewsPipeline:
         ent = {"entity_id": "C01", "kind": "company", "name": "ACME SL", "aliases": ["ACME Norte"]}
         plan = ke.build_query_plan([ent], cfg)
         assert len(plan["C01"]) == 2
-        since_dt = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        now_dt = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        since_dt = datetime(2026, 12, 1, tzinfo=UTC)
+        now_dt = datetime(2026, 12, 17, tzinfo=UTC)
 
         session = FakeSession(lambda u, h, i: FakeResponse(429, b"rate limit", {"Retry-After": "1"}))
         statuses: list = []
@@ -1496,8 +1502,8 @@ class TestNewsPipeline:
         cfg = _news_cfg()
         ent = {"entity_id": "C01", "kind": "company", "name": "ACME SL", "aliases": []}
         plan = ke.build_query_plan([ent], cfg)
-        since_dt = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        since_dt = datetime(2026, 12, 1, tzinfo=UTC)
+        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
         session = FakeSession(lambda u, h, i: FakeResponse(200, b"Your query was too short or too long.\n"))
         statuses: list = []
         findings: list = []
@@ -1513,20 +1519,20 @@ class TestNewsPipeline:
         cfg = _news_cfg()
         ent = {"entity_id": "C01", "kind": "company", "name": "ACME SL", "aliases": []}
         plan = ke.build_query_plan([ent], cfg)
-        since_dt = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+        since_dt = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
         online_session = FakeSession(lambda u, h, i: FakeResponse(200, GDELT_JSON))
         client = make_client(tmp_path, session=online_session)
         statuses: list = []
         findings: list = []
         h1 = ke.fetch_gdelt_news(client, cfg, [ent], plan, statuses, findings,
-                                 since_dt=since_dt, now_dt=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc))
+                                 since_dt=since_dt, now_dt=datetime(2026, 12, 17, 8, 0, tzinfo=UTC))
         assert len(h1) == 1 and len(online_session.calls) == 1
 
         offline = make_client(tmp_path, session=FakeSession(None), offline=True)
         statuses2: list = []
         findings2: list = []
         h2 = ke.fetch_gdelt_news(offline, cfg, [ent], plan, statuses2, findings2,
-                                 since_dt=since_dt, now_dt=datetime(2026, 12, 17, 20, 0, tzinfo=timezone.utc))
+                                 since_dt=since_dt, now_dt=datetime(2026, 12, 17, 20, 0, tzinfo=UTC))
         assert len(h2) == 1 and statuses2[-1]["status"] == "ok"
         assert statuses2[-1]["from_cache"] is True
 
@@ -1583,8 +1589,8 @@ class TestNewsPipeline:
         cfg = _news_cfg()
         ent = {"entity_id": "C01", "kind": "company", "name": "ACME SL", "aliases": []}
         plan = ke.build_query_plan([ent], cfg)
-        since_dt = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        now_dt = datetime(2026, 12, 17, tzinfo=timezone.utc)
+        since_dt = datetime(2026, 12, 1, tzinfo=UTC)
+        now_dt = datetime(2026, 12, 17, tzinfo=UTC)
         statuses: list = []
         findings: list = []
         session = FakeSession(None)
@@ -1651,7 +1657,7 @@ class TestNewsPipeline:
         cfg["news"]["max_hits_per_entity"] = 2
         ent = {"entity_id": "P01", "kind": "person", "name": "Juan Perez Garcia", "aliases": ["J. Perez"]}
         since_days = 30
-        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 
         def gdelt_payload():
             articles = [
@@ -2012,6 +2018,7 @@ class TestEntityExtraction:
         with pytest.raises(ke.EddInputError):
             ke.prepare_entities(bundle_path, tmp_path / "out", company_override="   ")
 
+    @pytest.mark.skipif(kp is None, reason="modulo opcional kyb_preprocess no presente en este repo")
     def test_prepare_entities_raw_document_pipeline(self, tmp_path, monkeypatch):
         # MarkItDown falso y determinista para el documento de texto.
         class FakeResult:
@@ -2193,7 +2200,7 @@ def _un_xml_with_entity(name: str) -> bytes:
         "<UN_LIST_TYPE>TEST</UN_LIST_TYPE><REFERENCE_NUMBER>TEST.001</REFERENCE_NUMBER>"
         "<COMMENTS1>Entidad de prueba</COMMENTS1>"
         "</ENTITY></ENTITIES></CONSOLIDATED_LIST>"
-    ).encode("utf-8")
+    ).encode()
 
 
 class TestScoring:
@@ -2312,7 +2319,7 @@ class TestRunScreeningAndReports:
         bundle_path.write_text(json.dumps(make_bundle()), encoding="utf-8")
         out = tmp_path / "out"
         prepared = ke.prepare_entities(bundle_path, out)
-        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
         session = FakeSession(self._full_handler())
         screening = ke.run_screening(
             make_client(tmp_path / "cache", session=session), cfg, prepared,
@@ -2421,7 +2428,7 @@ class TestRunScreeningAndReports:
         prepared = prepare_from_bundle(make_bundle())
         screening = ke.run_screening(
             make_client(tmp_path, session=session), cfg, prepared,
-            since_days=30, now_dt=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+            since_days=30, now_dt=datetime(2026, 12, 17, 12, 0, tzinfo=UTC),
         )
         overall = screening["overall"]
         assert overall["screening_complete"] is False
@@ -2446,7 +2453,7 @@ class TestRunScreeningAndReports:
         screening = ke.run_screening(
             make_client(tmp_path, session=session), cfg, prepared,
             enabled_watchlists=False, enabled_news=False, enabled_registry=False,
-            now_dt=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+            now_dt=datetime(2026, 12, 17, 12, 0, tzinfo=UTC),
         )
         assert session.calls == []
         assert screening["overall"]["risk_level"] == "undetermined"
@@ -2477,7 +2484,7 @@ class TestRunScreeningAndReports:
         prepared = prepare_from_bundle(make_bundle())
         screening = ke.run_screening(
             make_client(tmp_path, session=FakeSession(handler)), cfg, prepared,
-            since_days=30, now_dt=datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+            since_days=30, now_dt=datetime(2026, 12, 17, 12, 0, tzinfo=UTC),
         )
         c1 = {e["entity_id"]: e for e in screening["entities"]}["C01"]
         assert c1["score_breakdown"]["adverse_media"] == 5.0
@@ -2532,7 +2539,7 @@ class TestCliMain:
         out = tmp_path / "out"
 
         un_xml = _un_xml_with_entity("CONSTRUCCIONES EJEMPLO SL")
-        article_day = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y%m%dT%H%M%SZ")
+        article_day = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y%m%dT%H%M%SZ")
 
         def handler(url, headers, idx):
             if "fake.test/un_sc.xml" in url:
@@ -2559,7 +2566,7 @@ class TestCliMain:
             "--since-days", "30", "--max-news-per-entity", "10", "--timeout", "5",
         ])
         captured = capsys.readouterr()
-        assert rc == 0, captured.err
+        assert rc == ke.EXIT_ALERTS_FOUND, captured.err
         assert "Informe EDD generado en:" in captured.out
         assert "Nivel global: crítico" in captured.out
         for name in ("edd_report.json", "edd_report.md", "edd_findings.csv", "edd_manifest.json"):
@@ -2586,7 +2593,7 @@ class TestCliMain:
             "--cache-dir", str(out / "cache"), "--offline", "--since-days", "30",
         ])
         cap2 = capsys.readouterr()
-        assert rc2 == 0, cap2.err
+        assert rc2 == ke.EXIT_ALERTS_FOUND, cap2.err
         report2 = json.loads((out2 / "edd_report.json").read_text(encoding="utf-8"))
         assert report2["options"]["offline"] is True
         assert report2["overall"]["risk_level"] == "critical"
@@ -2664,6 +2671,7 @@ class TestCliMain:
         assert report["options"]["public_rss_enabled"] is True
         assert report["overall"]["risk_level"] == "undetermined"
 
+    @pytest.mark.skipif(kp is None, reason="modulo opcional kyb_preprocess no presente en este repo")
     def test_main_raw_document_pipeline(self, tmp_path, monkeypatch, capsys):
         class FakeResult:
             def __init__(self, text):
