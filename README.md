@@ -1,4 +1,4 @@
-# osint-edd-screener
+# Osint edd screener
 
 Herramienta local de cribado OSINT y *Enhanced Due Diligence* (EDD) para sociedades, accionistas, directivos y entidades relacionadas. Consulta fuentes públicas y abiertas (listas oficiales de sanciones, watchlists, medios adversos, registros GLEIF/VIES, listas locales de jurisdicciones/debarment/supervisores y huella digital opcional), genera un informe estructurado y deja trazabilidad auditable de fuentes, estados y snapshots.
 
