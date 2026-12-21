@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import email.utils
 import gzip
 import json
 import os
@@ -25,7 +26,7 @@ SECRET_QUERY_PARAMS = frozenset({"api_key", "apikey", "access_key", "secret", "s
 @dataclass
 class HttpResponse:
     ok: bool
-    status: int
+    status: int = 0
     content: bytes = b""
     url: str = ""
     from_cache: bool = False
@@ -114,6 +115,10 @@ class HardenedHttpClient:
         else:
             self.user_agent = DEFAULT_USER_AGENT
         self.session = session if session is not None else requests.Session()
+        try:
+            self.session.headers.update({"User-Agent": self.user_agent, "Accept": "*/*"})
+        except Exception:
+            pass
         self.min_intervals: dict[str, float] = {}
         self._last_request: dict[str, float] = {}
 
@@ -175,12 +180,15 @@ class HardenedHttpClient:
             "last_modified": last_modified,
         }
         bin_path, meta_path = self._cache_paths(key)
-        self.http_cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp_bin = bin_path.with_name(f"{bin_path.name}.tmp{os.getpid()}")
-        with gzip.open(tmp_bin, "wb", compresslevel=6) as fh:
-            fh.write(content)
-        os.replace(tmp_bin, bin_path)
-        _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+        try:
+            self.http_cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp_bin = bin_path.with_name(f"{bin_path.name}.tmp{os.getpid()}")
+            with gzip.open(tmp_bin, "wb", compresslevel=6) as fh:
+                fh.write(content)
+            os.replace(tmp_bin, bin_path)
+            _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            pass
         return fetched_at, digest
 
     def _throttle(self, full_url: str) -> None:
@@ -232,6 +240,27 @@ class HardenedHttpClient:
         except Exception as exc:
             return None, f"error leyendo respuesta: {clean_text(str(exc), 200)}"
 
+    @staticmethod
+    def _retry_after_seconds(resp: Any) -> float | None:
+        headers = getattr(resp, "headers", None) or {}
+        raw = _header_get(headers, "Retry-After")
+        if not raw:
+            return None
+        try:
+            value = float(raw)
+            return max(0.0, min(value, 120.0))
+        except ValueError:
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return max(0.0, min((dt - datetime.now(UTC)).total_seconds(), 120.0))
+
     def request(
         self,
         url: str,
@@ -240,11 +269,13 @@ class HardenedHttpClient:
         headers: dict[str, str] | None = None,
         cache_ttl_hours: float | None = None,
         max_bytes: int | None = None,
-        allow_stale: bool = False,
+        source: str = "",
+        allow_stale: bool = True,
         bypass_cache: bool | None = None,
         cache_namespace: str = "",
     ) -> HttpResponse:
         """Ejecuta peticion GET endurecida. Solo admite http/https."""
+        del source
         now = float(self.now_func())
         now_iso = iso_utc(datetime.fromtimestamp(now, tz=UTC))
         if not is_http_url(url):
@@ -286,24 +317,25 @@ class HardenedHttpClient:
                 fetched_at=now_iso,
             )
 
-        req_headers: dict[str, str] = {"User-Agent": self.user_agent, "Accept": "*/*"}
+        req_headers: dict[str, str | bytes] = {"User-Agent": self.user_agent, "Accept": "*/*"}
         if headers:
             for k, v in headers.items():
                 req_headers[str(k)] = str(v)
         if cached is not None and not skip_fresh:
             etag = str(cached["meta"].get("etag") or "")
             lm = str(cached["meta"].get("last_modified") or "")
-            if etag:
+            if etag and "If-None-Match" not in req_headers:
                 req_headers["If-None-Match"] = etag
-            if lm:
+            if lm and "If-Modified-Since" not in req_headers:
                 req_headers["If-Modified-Since"] = lm
 
-        full_request_url = build_url_redacted(url, params) if not params else (
-            url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        full_request_url = url if not params else (
+            url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
         )
         attempts = self.retries + 1
         last_error = ""
         last_status = 0
+        retryable_failure = False
 
         for attempt in range(attempts):
             self._throttle(cache_url)
@@ -320,13 +352,16 @@ class HardenedHttpClient:
                 ctype = _header_get(resp_headers, "Content-Type")
                 if status == 304 and cached is not None:
                     meta = cached["meta"]
+                    eff_ctype = ctype or str(meta.get("content_type", ""))
+                    eff_etag = _header_get(resp_headers, "ETag") or str(meta.get("etag", ""))
+                    eff_lm = _header_get(resp_headers, "Last-Modified") or str(meta.get("last_modified", ""))
                     fetched_at, digest = self._write_cache(
                         key,
                         cache_url,
                         cached["content"],
-                        ctype or str(meta.get("content_type", "")),
-                        etag=_header_get(resp_headers, "ETag") or str(meta.get("etag", "")),
-                        last_modified=_header_get(resp_headers, "Last-Modified") or str(meta.get("last_modified", "")),
+                        eff_ctype,
+                        etag=eff_etag,
+                        last_modified=eff_lm,
                     )
                     return HttpResponse(
                         ok=True,
@@ -336,16 +371,16 @@ class HardenedHttpClient:
                         from_cache=True,
                         stale=False,
                         fetched_at=fetched_at,
-                        content_type=ctype or str(meta.get("content_type", "")),
+                        content_type=clean_text(eff_ctype, 120),
                         sha256=digest,
-                        etag=_header_get(resp_headers, "ETag") or str(meta.get("etag", "")),
-                        last_modified=_header_get(resp_headers, "Last-Modified") or str(meta.get("last_modified", "")),
+                        etag=eff_etag,
+                        last_modified=eff_lm,
                         not_modified=True,
                     )
                 if status == 200:
                     content, err = self._read_limited(resp, limit)
                     if content is None:
-                        return HttpResponse(ok=False, status=200, url=cache_url, error=err, fetched_at=now_iso)
+                        return HttpResponse(ok=False, status=200, url=cache_url, error=err or "respuesta invalida", fetched_at=now_iso)
                     etag = _header_get(resp_headers, "ETag")
                     lm = _header_get(resp_headers, "Last-Modified")
                     try:
@@ -358,7 +393,7 @@ class HardenedHttpClient:
                         content=content,
                         url=cache_url,
                         fetched_at=fetched_at,
-                        content_type=ctype,
+                        content_type=clean_text(ctype, 120),
                         sha256=digest,
                         etag=etag,
                         last_modified=lm,
@@ -366,13 +401,19 @@ class HardenedHttpClient:
                 last_status = status
                 last_error = f"HTTP {status}"
                 if status == 429 or 500 <= status <= 599:
+                    retryable_failure = True
                     if attempt < attempts - 1:
-                        delay = self.backoff_base * (2 ** attempt)
+                        delay = self._retry_after_seconds(resp)
+                        if delay is None:
+                            delay = self.backoff_base * (2 ** attempt)
                         self.sleep_func(min(max(delay, 0.0), 120.0))
                         continue
+                    break
+                retryable_failure = False
                 break
             except Exception as exc:
                 last_error = clean_text(f"{type(exc).__name__}: {exc}", 200)
+                retryable_failure = True
                 if attempt < attempts - 1:
                     self.sleep_func(min(self.backoff_base * (2 ** attempt), 120.0))
                     continue
@@ -384,7 +425,7 @@ class HardenedHttpClient:
                     except Exception:
                         pass
 
-        if cached is not None and allow_stale:
+        if cached is not None and allow_stale and (retryable_failure or last_status in (0, 429) or last_status >= 500):
             meta = cached["meta"]
             return HttpResponse(
                 ok=True,

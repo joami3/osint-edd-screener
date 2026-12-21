@@ -54,7 +54,6 @@ import argparse
 import csv
 import requests
 import email.utils
-import gzip
 import hashlib
 import html
 import importlib
@@ -69,9 +68,7 @@ import tempfile
 import time
 import unicodedata
 import urllib.parse
-import zlib
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -91,10 +88,12 @@ from edd_screener import (  # noqa: E402
     RULES_VERSION,
     __version__ as SCREENER_VERSION,
 )
+from edd_screener.http_client import (  # noqa: E402
+    HardenedHttpClient,
+    HttpResponse,
+)
 from edd_screener.identifiers import (  # noqa: E402
     MIN_ID_MATCH_LENGTH,
-    build_identifier_record,
-    namespaces_compatible,
     normalize_id_value,
     parse_eu_vat,
     validate_lei_checksum,
@@ -103,7 +102,6 @@ from edd_screener.manifest import build_run_manifest  # noqa: E402
 from edd_screener.matching import (  # noqa: E402
     compare_identifiers,
     evaluate_match_decision,
-    token_jaccard,
 )
 from edd_screener.risk_rules import (  # noqa: E402
     NEGATIVE_QUERY_TERMS as _CORE_NEGATIVE_QUERY_TERMS,
@@ -140,7 +138,6 @@ from edd_screener.validation import (  # noqa: E402
 )
 
 EDD_VERSION = f"osint_edd_screener/{SCREENER_VERSION}"
-DEFAULT_USER_AGENT = "osint-edd-screener/2.0 (Enhanced Due Diligence; public OSINT screening)"
 SUPPORTED_DOC_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".csv", ".txt", ".md"}
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SEVERITY_LABELS = {
@@ -1005,40 +1002,9 @@ def _now_epoch() -> float:
     return time.time()
 
 
-@dataclass
-class HttpResponse:
-    ok: bool
-    status: int = 0
-    content: bytes = b""
-    url: str = ""
-    error: str = ""
-    from_cache: bool = False
-    stale: bool = False
-    fetched_at: str = ""
-    content_type: str = ""
-    sha256: str = ""
-    etag: str = ""
-    last_modified: str = ""
-    not_modified: bool = False
+class HttpClient(HardenedHttpClient):
+    """Adaptador de `HardenedHttpClient` con sesion inyectable y relojes del modulo."""
 
-
-def _build_url(url: str, params: Optional[Dict[str, Any]] = None) -> str:
-    if not params:
-        return url
-    safe_params: Dict[str, Any] = {}
-    for k, v in params.items():
-        if str(k).lower() in {"api_key", "apikey", "access_key", "secret"}:
-            continue
-        safe_params[k] = v
-    try:
-        prepared = requests.Request("GET", url, params=safe_params).prepare()
-        return prepared.url or url
-    except Exception:
-        query = urllib.parse.urlencode([(str(k), str(v)) for k, v in safe_params.items()], doseq=True)
-        return f"{url}?{query}" if query else url
-
-
-class HttpClient:
     def __init__(
         self,
         cache_dir: Path,
@@ -1057,313 +1023,21 @@ class HttpClient:
         now_func: Optional[Callable[[], float]] = None,
         bypass_cache: bool = False,
     ) -> None:
-        self.cache_dir = Path(cache_dir)
-        self.http_cache_dir = self.cache_dir / "http"
-        self.http_cache_dir.mkdir(parents=True, exist_ok=True)
-        self.timeout = float(timeout)
-        self.retries = int(retries)
-        self.cache_ttl_hours = float(cache_ttl_hours)
-        self.offline = bool(offline)
-        self.max_bytes = int(max_bytes)
-        self.backoff_base = float(backoff_base)
-        self.bypass_cache = bool(bypass_cache)
-        self.sleep_func = sleep_func or (lambda s: _sleep(s))
-        self.monotonic_func = monotonic_func or (lambda: _monotonic())
-        self.now_func = now_func or (lambda: _now_epoch())
-        if user_agent:
-            self.user_agent = user_agent
-        elif contact:
-            self.user_agent = f"{DEFAULT_USER_AGENT}; contact: {clean_text(contact, 160)}"
-        else:
-            self.user_agent = DEFAULT_USER_AGENT
-        self.session = session if session is not None else SESSION_FACTORY()
-        try:
-            self.session.headers.update({"User-Agent": self.user_agent, "Accept": "*/*"})
-        except Exception:
-            pass
-        self.min_intervals: Dict[str, float] = {}
-        self._last_request: Dict[str, float] = {}
-
-    def close(self) -> None:
-        try:
-            if hasattr(self.session, "close"):
-                self.session.close()
-        except Exception:
-            pass
-
-    def set_min_interval(self, host_fragment: str, seconds: float) -> None:
-        if seconds and seconds > 0:
-            self.min_intervals[host_fragment.lower()] = float(seconds)
-
-    def _cache_paths(self, key: str) -> Tuple[Path, Path]:
-        return self.http_cache_dir / f"{key}.bin.gz", self.http_cache_dir / f"{key}.json"
-
-    def _read_cache(self, key: str) -> Optional[Dict[str, Any]]:
-        bin_path, meta_path = self._cache_paths(key)
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if not isinstance(meta, dict):
-                return None
-            if not isinstance(meta.get("fetched_epoch"), (int, float)):
-                return None
-            content = gzip.decompress(bin_path.read_bytes())
-            if not isinstance(content, (bytes, bytearray)):
-                return None
-            raw = bytes(content)
-            expected_sha = str(meta.get("sha256") or "")
-            actual_sha = sha256_bytes(raw)
-            if expected_sha and actual_sha != expected_sha:
-                return None
-            meta.setdefault("sha256", actual_sha)
-            return {"meta": meta, "content": raw}
-        except (OSError, ValueError, TypeError, gzip.BadGzipFile, EOFError, zlib.error):
-            return None
-
-    def _write_cache(
-        self, key: str, full_url: str, content: bytes, content_type: str,
-        *, etag: str = "", last_modified: str = "",
-    ) -> str:
-        fetched_epoch = float(self.now_func())
-        fetched_at = iso_utc(datetime.fromtimestamp(fetched_epoch, tz=timezone.utc))
-        meta = {
-            "url": full_url, "fetched_epoch": fetched_epoch, "fetched_at": fetched_at,
-            "status": 200, "content_type": clean_text(content_type, 120), "size": len(content),
-            "sha256": sha256_bytes(content), "etag": etag, "last_modified": last_modified,
-        }
-        bin_path, meta_path = self._cache_paths(key)
-        try:
-            self.http_cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp_bin = bin_path.with_name(bin_path.name + f".tmp{os.getpid()}")
-            with gzip.open(tmp_bin, "wb", compresslevel=6) as fh:
-                fh.write(content)
-            os.replace(tmp_bin, bin_path)
-            tmp_meta = meta_path.with_name(meta_path.name + f".tmp{os.getpid()}")
-            tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp_meta, meta_path)
-        except OSError:
-            pass
-        return fetched_at
-
-    def _throttle(self, full_url: str) -> None:
-        try:
-            host = urllib.parse.urlsplit(full_url).netloc.lower()
-        except ValueError:
-            host = ""
-        if not host:
-            return
-        interval = 0.0
-        for fragment, seconds in self.min_intervals.items():
-            if fragment and fragment in host:
-                interval = max(interval, seconds)
-        if interval <= 0:
-            return
-        now = self.monotonic_func()
-        last = self._last_request.get(host)
-        if last is not None:
-            wait = interval - (now - last)
-            if wait > 0:
-                self.sleep_func(wait)
-        self._last_request[host] = self.monotonic_func()
-
-    def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        merged = {"User-Agent": self.user_agent, "Accept": "*/*"}
-        if extra:
-            for k, v in extra.items():
-                merged[str(k)] = str(v)
-        return merged
-
-    @staticmethod
-    def _read_limited(resp: Any, max_bytes: int) -> Tuple[Optional[bytes], str]:
-        headers = getattr(resp, "headers", None) or {}
-        try:
-            declared = headers.get("Content-Length") or headers.get("content-length")
-            if declared is not None and str(declared).isdigit() and int(declared) > max_bytes:
-                return None, f"respuesta excede el tamano maximo permitido ({max_bytes} bytes)"
-        except Exception:
-            pass
-        iter_content = getattr(resp, "iter_content", None)
-        try:
-            if callable(iter_content):
-                chunks: List[bytes] = []
-                total = 0
-                for chunk in iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    if isinstance(chunk, str):
-                        chunk = chunk.encode("utf-8", errors="replace")
-                    total += len(chunk)
-                    if total > max_bytes:
-                        return None, f"respuesta excede el tamano maximo permitido ({max_bytes} bytes)"
-                    chunks.append(chunk)
-                return b"".join(chunks), ""
-            content = getattr(resp, "content", b"") or b""
-            if isinstance(content, str):
-                content = content.encode("utf-8", errors="replace")
-            if len(content) > max_bytes:
-                return None, f"respuesta excede el tamano maximo permitido ({max_bytes} bytes)"
-            return bytes(content), ""
-        except Exception as exc:
-            return None, f"error leyendo respuesta: {safe_error(exc)}"
-
-    def _retry_after_seconds(self, resp: Any) -> Optional[float]:
-        headers = getattr(resp, "headers", None) or {}
-        for key in ("Retry-After", "retry-after"):
-            if key in headers:
-                raw = clean_text(headers.get(key), 40)
-                try:
-                    val = float(raw)
-                    return max(0.0, min(val, 120.0))
-                except ValueError:
-                    dt = parse_utc_datetime(raw)
-                    if dt is not None:
-                        return max(0.0, min((dt - datetime.now(timezone.utc)).total_seconds(), 120.0))
-        return None
-
-    def request(
-        self,
-        url: str,
-        *,
-        params: Optional[Dict[str, Any]] = None,
-        headers: Optional[Dict[str, str]] = None,
-        cache_ttl_hours: Optional[float] = None,
-        max_bytes: Optional[int] = None,
-        source: str = "",
-        allow_stale: bool = True,
-        bypass_cache: Optional[bool] = None,
-        cache_namespace: str = "",
-    ) -> HttpResponse:
-        del source  # reservado para telemetria/logs; no se persiste PII adicional
-        ttl_hours = self.cache_ttl_hours if cache_ttl_hours is None else float(cache_ttl_hours)
-        limit = self.max_bytes if max_bytes is None else int(max_bytes)
-        full_url = _build_url(url, params)
-        if not is_http_url(url):
-            return HttpResponse(
-                ok=False, status=0, url=clean_text(url, 300),
-                error="esquema URL no permitido (solo http/https)",
-                fetched_at=iso_utc(datetime.fromtimestamp(float(self.now_func()), tz=timezone.utc)),
-            )
-        key_material = (cache_namespace + "\n" if cache_namespace else "") + full_url
-        key = sha256_text(key_material)
-        now = float(self.now_func())
-        ttl_seconds = max(0.0, ttl_hours) * 3600.0
-        cached = self._read_cache(key)
-        skip_fresh = self.bypass_cache if bypass_cache is None else bool(bypass_cache)
-        if cached is not None:
-            meta = cached["meta"]
-            age = now - float(meta.get("fetched_epoch", 0.0))
-            fresh = age <= ttl_seconds and not skip_fresh
-            if self.offline or fresh:
-                return HttpResponse(
-                    ok=True, status=200, content=cached["content"], url=full_url,
-                    from_cache=True, stale=(age > ttl_seconds),
-                    fetched_at=clean_text(meta.get("fetched_at", ""), 40),
-                    content_type=clean_text(meta.get("content_type", ""), 120),
-                    sha256=str(meta.get("sha256", "")),
-                    etag=str(meta.get("etag", "")),
-                    last_modified=str(meta.get("last_modified", "")),
-                )
-        if self.offline:
-            return HttpResponse(
-                ok=False, status=0, url=full_url, error="sin respuesta en cache (modo offline)",
-                fetched_at=iso_utc(datetime.fromtimestamp(now, tz=timezone.utc)),
-            )
-        extra_headers = dict(headers) if headers else {}
-        if cached is not None and not skip_fresh:
-            cached_etag = str(cached["meta"].get("etag") or "")
-            cached_lm = str(cached["meta"].get("last_modified") or "")
-            if cached_etag and "If-None-Match" not in extra_headers:
-                extra_headers["If-None-Match"] = cached_etag
-            if cached_lm and "If-Modified-Since" not in extra_headers:
-                extra_headers["If-Modified-Since"] = cached_lm
-        last_error = ""
-        last_status = 0
-        retryable_failure = False
-        attempts = max(0, self.retries) + 1
-        for attempt in range(attempts):
-            self._throttle(full_url)
-            resp = None
-            try:
-                resp = self.session.get(
-                    full_url, headers=self._headers(extra_headers),
-                    timeout=(min(10.0, self.timeout), self.timeout), stream=True,
-                )
-                status = int(getattr(resp, "status_code", 0) or 0)
-                content_type = ""
-                etag = ""
-                last_modified = ""
-                try:
-                    resp_headers = getattr(resp, "headers", None) or {}
-                    content_type = resp_headers.get("Content-Type") or resp_headers.get("content-type") or ""
-                    etag = clean_text(resp_headers.get("ETag") or resp_headers.get("etag") or "", 200)
-                    last_modified = clean_text(resp_headers.get("Last-Modified") or resp_headers.get("last-modified") or "", 120)
-                except Exception:
-                    content_type = ""
-                if status == 304 and cached is not None:
-                    meta = cached["meta"]
-                    eff_ctype = content_type or clean_text(meta.get("content_type", ""), 120)
-                    eff_etag = etag or str(meta.get("etag", ""))
-                    eff_lm = last_modified or str(meta.get("last_modified", ""))
-                    fetched_at = self._write_cache(key, full_url, cached["content"], eff_ctype, etag=eff_etag, last_modified=eff_lm)
-                    return HttpResponse(
-                        ok=True, status=304, content=cached["content"], url=full_url,
-                        from_cache=True, stale=False, fetched_at=fetched_at,
-                        content_type=clean_text(eff_ctype, 120),
-                        sha256=str(meta.get("sha256", "") or sha256_bytes(cached["content"])),
-                        etag=eff_etag, last_modified=eff_lm, not_modified=True,
-                    )
-                if status == 200:
-                    content, err = self._read_limited(resp, limit)
-                    if content is None:
-                        return HttpResponse(
-                            ok=False, status=200, url=full_url, error=err or "respuesta invalida",
-                            fetched_at=iso_utc(datetime.fromtimestamp(now, tz=timezone.utc)),
-                        )
-                    fetched_at = self._write_cache(key, full_url, content, content_type, etag=etag, last_modified=last_modified)
-                    return HttpResponse(
-                        ok=True, status=200, content=content, url=full_url,
-                        fetched_at=fetched_at, content_type=clean_text(content_type, 120),
-                        sha256=sha256_bytes(content), etag=etag, last_modified=last_modified,
-                    )
-                last_status = status
-                if status == 429 or 500 <= status <= 599:
-                    last_error = f"HTTP {status}"
-                    retryable_failure = True
-                    if attempt < attempts - 1:
-                        delay = self._retry_after_seconds(resp)
-                        if delay is None:
-                            delay = self.backoff_base * (2 ** attempt)
-                        self.sleep_func(min(max(delay, 0.0), 120.0))
-                        continue
-                    break
-                # 4xx no reintentable.
-                last_error = f"HTTP {status}"
-                retryable_failure = False
-                break
-            except Exception as exc:
-                last_error = safe_error(exc)
-                retryable_failure = True
-                if attempt < attempts - 1:
-                    self.sleep_func(min(self.backoff_base * (2 ** attempt), 120.0))
-                    continue
-                break
-            finally:
-                if resp is not None and hasattr(resp, "close"):
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
-        if cached is not None and allow_stale and (retryable_failure or last_status in (0, 429) or last_status >= 500):
-            meta = cached["meta"]
-            return HttpResponse(
-                ok=True, status=last_status or 200, content=cached["content"], url=full_url,
-                from_cache=True, stale=True, error=last_error,
-                fetched_at=clean_text(meta.get("fetched_at", ""), 40),
-                content_type=clean_text(meta.get("content_type", ""), 120),
-                sha256=str(meta.get("sha256", "")),
-            )
-        return HttpResponse(
-            ok=False, status=last_status, url=full_url, error=last_error or "error de red",
-            fetched_at=iso_utc(datetime.fromtimestamp(now, tz=timezone.utc)),
+        super().__init__(
+            cache_dir,
+            timeout=timeout,
+            retries=retries,
+            cache_ttl_hours=cache_ttl_hours,
+            offline=offline,
+            contact=contact,
+            user_agent=user_agent,
+            session=session if session is not None else SESSION_FACTORY(),
+            max_bytes=max_bytes,
+            backoff_base=backoff_base,
+            sleep_func=sleep_func or _sleep,
+            monotonic_func=monotonic_func or _monotonic,
+            now_func=now_func or _now_epoch,
+            bypass_cache=bypass_cache,
         )
 
 
@@ -2161,7 +1835,7 @@ def load_watchlists(
             add_source_status(
                 statuses, source="ofac_sdn", category="watchlist", status=status,
                 detail=detail or "OFAC SDN + alias + direcciones", items=len(parsed),
-                elapsed_ms=_elapsed_ms(start), from_cache=from_cache or sdn_resp.from_cache, stale=stale,
+                elapsed_ms=_elapsed_ms(start), from_cache=from_cache, stale=stale,
                 retrieved_at=sdn_resp.fetched_at, url=endpoints["ofac_sdn"],
                 http_status=sdn_resp.status, snapshot_sha256=getattr(sdn_resp, "sha256", "") or sha256_bytes(sdn),
                 min_records=min_ofac, not_modified_304=bool(getattr(sdn_resp, "not_modified", False)),
@@ -2376,9 +2050,7 @@ def make_raw_finding(
     reason_codes: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     resolved_bucket = "coverage_gap" if classification == "coverage_gap" else bucket
-    resolved_reasons = list(reason_codes) if reason_codes is not None else (
-        ["WATCHLIST_UNAVAILABLE"] if code == "SOURCE_UNAVAILABLE" else ([code] if code else [])
-    )
+    resolved_reasons = list(reason_codes) if reason_codes is not None else ([code] if code else [])
     return {
         "code": code,
         "severity": severity,
@@ -2496,11 +2168,14 @@ def _best_registry_name_similarity(entity: Dict[str, Any], record: Dict[str, Any
 def _extract_leis(company: Dict[str, Any]) -> List[str]:
     leis: List[str] = []
     for ident in company.get("identifiers") or []:
+        if not isinstance(ident, dict):
+            continue
         value = clean_text(ident.get("value", ""), 60).upper()
         itype = fold_text(ident.get("type", ""))
-        if "lei" in itype or re.fullmatch(r"[A-Z0-9]{18}[0-9]{2}", value):
-            if value and value not in leis:
-                leis.append(value)
+        if not value or ("lei" not in itype and not re.fullmatch(r"[A-Z0-9]{18}[0-9]{2}", value)):
+            continue
+        if validate_lei_checksum(value) and value not in leis:
+            leis.append(value)
     return leis[:2]
 
 
@@ -2509,7 +2184,7 @@ def _fiscal_identifier_values(company: Dict[str, Any]) -> List[str]:
     for ident in company.get("identifiers") or []:
         value = _norm_alnum(ident.get("value", ""))
         itype = fold_text(ident.get("type", ""))
-        if len(value) >= 5 and "lei" not in itype:
+        if len(value) >= 5 and "lei" not in itype and not validate_lei_checksum(value):
             values.append(value)
     return dedupe_preserve(values)
 
@@ -2568,7 +2243,7 @@ def run_registry_checks(
     g_items = 0
     if not gleif_enabled:
         add_source_status(
-            statuses, source="gleif", category="registry", status="disabled" if enabled_flag else "disabled",
+            statuses, source="gleif", category="registry", status="disabled",
             detail="desactivado por --no-registry" if not enabled_flag else "desactivado por configuracion",
             items=0,
         )
@@ -5174,7 +4849,7 @@ def run_screening(
                 "raw_total": raw_total,
                 "capped_total": total,
             },
-            "screening_complete": screening_complete,
+            "screening_complete": bool(screening_complete and not degraded_sources),
             "coverage": {"watchlist_ok": watch_ok, "news_ok": news_ok},
             "watchlist_matches": compact_matches,
             "adverse_media": {
@@ -5209,18 +4884,22 @@ def run_screening(
             {"companies_omitted": trunc_c, "persons_omitted": trunc_p},
             source="kyb_edd", requires_human_review=True,
         ))
-    if not screening_complete:
+    if not screening_complete or degraded_sources:
         missing: List[str] = []
         if not watch_ok:
             missing.append("ninguna fuente oficial de sanciones/watchlist respondio correctamente")
         if not news_ok:
             missing.append("ninguna fuente de noticias respondio correctamente")
+        degraded_unique = dedupe_strings(degraded_sources, 40)
+        if degraded_unique:
+            missing.append("fuentes degradadas/parciales: " + ", ".join(degraded_unique))
         findings.append(make_raw_finding(
             "SCREENING_INCOMPLETE", "medium", "coverage_gap",
             "Cribado OSINT incompleto: " + "; ".join(missing) + ". La ausencia de resultados no descarta riesgo.",
             {
                 "watchlist_coverage_ok": watch_ok, "official_watchlist_sources_ok": official_ok_sources,
                 "news_coverage_ok": news_ok, "news_sources_ok": news_sources_ok,
+                "degraded_sources": degraded_unique,
             },
             source="kyb_edd", requires_human_review=True,
         ))
@@ -5442,6 +5121,7 @@ def build_report(
             "watchlists_enabled": not bool(flags.get("no_watchlists")),
             "news_enabled": not bool(flags.get("no_news")),
             "registry_enabled": not bool(flags.get("no_registry")),
+            "footprint_enabled": bool(((cfg.get("sources") or {}).get("footprint") or {}).get("enabled", False)),
             "public_rss_enabled": bool(ncfg.get("google_news_rss") or ncfg.get("bing_news_rss")),
             "since_days": int(flags.get("since_days") if flags.get("since_days") is not None else cfg.get("since_days", 365)),
             "contact_configured": bool(clean_text(cfg.get("contact", ""), 160)),
@@ -5532,7 +5212,12 @@ def _md_detail_value(value: Any) -> str:
 
 FINDING_DETAIL_ORDER: List[Tuple[str, str]] = [
     ("source", "Fuente"),
+    ("code", "Código"),
     ("list_type", "Tipo de lista"),
+    ("list_tier", "Nivel de lista"),
+    ("name", "Nombre"),
+    ("notes", "Notas"),
+    ("snapshot_date", "Fecha del snapshot"),
     ("matched_name", "Nombre coincidente"),
     ("entry_primary_name", "Entrada en la lista"),
     ("entry_aliases", "Alias de la entrada"),
@@ -5568,6 +5253,12 @@ FINDING_DETAIL_ORDER: List[Tuple[str, str]] = [
     ("persons_omitted", "Personas omitidas"),
     ("ok_queries", "Consultas correctas"),
     ("errors", "Errores"),
+    ("domain", "Dominio"),
+    ("incorporation_date", "Fecha de constitución"),
+    ("rdap", "RDAP"),
+    ("dns", "DNS"),
+    ("crtsh", "crt.sh"),
+    ("degraded_sources", "Fuentes degradadas/parciales"),
 ]
 
 
@@ -5848,6 +5539,35 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 + (f" — nombre VIES: {md_escape(chk.get('name', ''))}" if chk.get("name") else "")
                 + (f" — error: {md_escape(chk.get('error', ''))}" if chk.get("error") else ""))
         add("")
+        footprint_entries = [fp for fp in (ent.get("footprint") or []) if isinstance(fp, dict)]
+        if footprint_entries:
+            add("#### Huella digital")
+            add("")
+            for fp in footprint_entries:
+                domain = clean_text(fp.get("domain", ""), 200)
+                add(f"- **Dominio:** {md_escape(domain or 'n/d')}")
+                rdap = fp.get("rdap") if isinstance(fp.get("rdap"), dict) else {}
+                rdap_parts = [
+                    f"{key}: {rdap[key]}" for key in ("registered", "expires", "age_days")
+                    if rdap.get(key) not in (None, "")
+                ]
+                if rdap_parts:
+                    add(f"  - RDAP: {md_escape('; '.join(rdap_parts))}")
+                dns = fp.get("dns") if isinstance(fp.get("dns"), dict) else {}
+                for label in ("MX", "NS", "DMARC"):
+                    if label not in dns:
+                        continue
+                    values = dns.get(label)
+                    values_txt = "; ".join(str(v) for v in values) if isinstance(values, (list, tuple)) else str(values)
+                    add(f"  - DNS {label}: {md_escape(values_txt or 'sin registros')}")
+                crtsh = fp.get("crtsh") if isinstance(fp.get("crtsh"), dict) else {}
+                crtsh_parts = [
+                    f"{key}: {crtsh[key]}" for key in ("count", "earliest_not_before", "latest_not_after")
+                    if crtsh.get(key) not in (None, "")
+                ]
+                if crtsh_parts:
+                    add(f"  - crt.sh: {md_escape('; '.join(crtsh_parts))}")
+            add("")
 
     # Metodologia
     method = report.get("methodology") or {}

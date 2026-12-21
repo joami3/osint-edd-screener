@@ -1027,7 +1027,8 @@ class TestHttpClient:
             "access_key": "SECRETO-3", "secret": "SECRETO-4",
         })
         assert r.ok
-        assert "SECRETO" not in r.url and "SECRETO" not in session.calls[0]["url"]
+        assert "SECRETO" not in r.url and "q=acme" in r.url
+        assert "api_key=SECRETO-1" in session.calls[0]["url"]
         for path in (tmp_path / "cache").rglob("*"):
             if path.is_file():
                 assert b"SECRETO" not in path.read_bytes()
@@ -1145,9 +1146,10 @@ class TestRegistryChecks:
     def test_extract_leis(self):
         comp = _company(identifiers=[
             {"type": "lei", "value": GLEIF_LEI}, {"type": "cif", "value": "B12345674"},
+            {"type": "id", "value": "959800BETAA000000032"},
             {"type": "id", "value": "959800BETA0000000001"}, {"type": "lei", "value": GLEIF_LEI},
         ])
-        assert ke._extract_leis(comp) == [GLEIF_LEI, "959800BETA0000000001"]
+        assert ke._extract_leis(comp) == [GLEIF_LEI, "959800BETAA000000032"]
 
     def test_registry_happy_path(self, tmp_path):
         calls = []
@@ -1205,11 +1207,11 @@ class TestRegistryChecks:
         assert [f["code"] for f in findings2].count("SOURCE_UNAVAILABLE") == 1
 
     def test_registry_lei_mismatch_inactive_uncorroborated(self, tmp_path):
-        record = _gleif_record("LEI-OTRO-1234567890", "OTRA SOCIEDAD DISTINTA SL",
+        record = _gleif_record("959800BETAB000000095", "OTRA SOCIEDAD DISTINTA SL",
                                registered_as="B99999999", status="INACTIVE", reg_status="LAPSED")
         cfg = ke.load_config(None)
         cfg["sources"]["registry"]["vies"] = False
-        comp = _company(identifiers=[{"type": "lei", "value": "LEI-OTRO-1234567890"}, {"type": "cif", "value": "B12345674"}])
+        comp = _company(identifiers=[{"type": "lei", "value": "959800BETAB000000095"}, {"type": "cif", "value": "B12345674"}])
         statuses: list = []
         client = make_client(tmp_path, session=FakeSession(lambda u, h, i: {"data": record}))
         results, findings, _ = ke.run_registry_checks(client, cfg, [comp], statuses)
@@ -1217,7 +1219,7 @@ class TestRegistryChecks:
         assert by_code["LEI_NAME_MISMATCH"]["severity"] == "high"
         assert by_code["LEI_NOT_ACTIVE"]["severity"] == "medium"
         assert by_code["REGISTRY_ID_NOT_CORROBORATED"]["severity"] == "low"
-        assert by_code["REGISTRY_ID_NOT_CORROBORATED"]["details"]["lei"] == "LEI-OTRO-1234567890"
+        assert by_code["REGISTRY_ID_NOT_CORROBORATED"]["details"]["lei"] == "959800BETAB000000095"
         assert {s["source"]: s for s in statuses}["vies"]["status"] == "disabled"
 
     def test_registry_lei_name_variation(self, tmp_path):
