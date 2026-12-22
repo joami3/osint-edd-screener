@@ -1,5 +1,21 @@
 # Cambios
 
+## Sin publicar
+
+- Corregido: GDELT rechazaba por longitud la consulta de noticias, que siempre ronda los 500 caracteres, y las corridas reales quedaban sin cobertura de prensa. Ahora se envía en bloques de 250 caracteres que cubren todos los términos, y se dividen más si GDELT los rechaza.
+- Corregido: un error transitorio de GDELT servido con HTTP 200 ya no se guarda en caché durante 12 horas.
+- GDELT responde 429 de forma esporádica y tarda en aceptar conexiones: ahora se espera hasta 45 s y se reintenta con pausas crecientes (`news.gdelt_timeout_seconds`, `news.gdelt_rate_limit_delay_seconds`). Lo ya obtenido queda en caché, así que repetir la corrida retoma lo que faltó.
+- `examples/run_examples.py --conservar-cache` permite esa repetición en los ejemplos.
+
+- Corregido: el país de la ficha no coincidía nunca con el de las listas oficiales. La ficha guarda un código (`ES`) y las listas suelen dar un nombre (`Spain`), y se comparaban como texto. Una sociedad con el mismo nombre y país salía como `JURISDICTION_MISMATCH` y no podía ser hit duro por nombre. **Las corridas nuevas pueden mostrar más hits duros**; la puntuación no cambia.
+- Corregido: un país no reconocido ya no cuenta como contradicción (`NAME_MATCH_NO_JURISDICTION`), y un país escrito con nombre en la ficha ya no se recorta a dos caracteres.
+- Corregido: los snapshots de jurisdicciones que solo indican el nombre del país coinciden también con fichas que dan el código.
+
+- Corregido: el ejemplo `03_degraded_exit20` no simulaba la fuente caída en un clon, porque `.gitignore` excluía su `config.json`. Ahora se llama `edd_config.json`.
+- Añadido: `run_examples.py` genera un `resumen.md` publicable por caso, sin titulares, rutas ni configuración.
+- Eliminado: `edd_screener.reranker`, un contrato que ningún código usaba. Sigue disponible en la etiqueta `v2.1.0`.
+- Documentación: resumen en inglés, motivo por el que no se publica el corpus de titulares y retirada de las latencias sin medir.
+
 ## 2.1.0 (2026-12-22)
 
 ### Cambios de comportamiento

@@ -39,6 +39,9 @@ jobs:
       - name: Tests (pytest)
         run: pytest -q --tb=short
 
+      - name: Example (degraded source)
+        run: python examples/run_examples.py 03_degraded_exit20
+
       - name: Benchmarks (smoke)
         run: |
           python benchmark/run_benchmark.py

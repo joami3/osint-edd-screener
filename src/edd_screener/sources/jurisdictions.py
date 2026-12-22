@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from edd_screener.countries import country_code
 from edd_screener.http_client import HardenedHttpClient
 from edd_screener.models import Finding, SourceStatus
 from edd_screener.sources.base import AdapterResult, SourceAdapter
@@ -233,13 +234,12 @@ def match_entity_jurisdictions(
     records: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Compara paises/ISO de una entidad con registros jurisdiccionales cargados."""
-    normalized_targets = {fold_text(c).strip() for c in entity_countries if fold_text(c).strip()}
+    normalized_targets = {country_code(c) or fold_text(c).strip() for c in entity_countries if fold_text(c).strip()}
     if not normalized_targets:
         return []
     hits: list[dict[str, Any]] = []
     for rec in records:
-        code = fold_text(rec.get("code", "")).strip()
-        name = fold_text(rec.get("name", "")).strip()
-        if (code and code in normalized_targets) or (name and name in normalized_targets):
+        values = (rec.get("code", ""), rec.get("name", ""))
+        if any((country_code(v) or fold_text(v).strip()) in normalized_targets for v in values if v):
             hits.append(dict(rec))
     return hits

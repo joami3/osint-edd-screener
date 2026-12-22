@@ -8,6 +8,7 @@ import io
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -47,7 +48,7 @@ def write_config(tmp_path: Path, *, min_ofac: int = 1) -> Path:
 
 
 def run_cli(tmp_path: Path, monkeypatch, *, titles: tuple[str, ...] = (), min_ofac: int = 1,
-            company: str = COMPANY) -> tuple[int, Path]:
+            company: str = COMPANY, input_file: Path | None = None) -> tuple[int, Path]:
     """Ejecuta la CLI con OFAC y GDELT simulados. Devuelve (codigo de salida, carpeta de salida)."""
     seen = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     articles = [
@@ -65,7 +66,8 @@ def run_cli(tmp_path: Path, monkeypatch, *, titles: tuple[str, ...] = (), min_of
     monkeypatch.setattr(ke, "_sleep", lambda seconds: None)
     out = tmp_path / "out"
     code = ke.main([
-        f"--company={company}", "--output", str(out), "--config", str(write_config(tmp_path, min_ofac=min_ofac)),
+        f"--input={input_file}" if input_file else f"--company={company}",
+        "--output", str(out), "--config", str(write_config(tmp_path, min_ofac=min_ofac)),
         "--since-days", "30",
     ])
     return code, out
@@ -334,6 +336,7 @@ def test_news_with_very_long_url_is_kept(tmp_path):
     cfg = load_config_safe()
     cfg["sources"]["news"]["gdelt"] = True
     cfg["news"]["max_query_names_per_entity"] = 1
+    cfg["news"]["gdelt_min_interval_seconds"] = 0
     articles = [{"title": f"{COMPANY} condenada por fraude", "url": u} for u in (url, other)]
     prepared = ke.prepare_entities(None, tmp_path, company_override=COMPANY)
     client = make_client(tmp_path, session=FakeSession(lambda *a: {"articles": articles}))
@@ -342,3 +345,73 @@ def test_news_with_very_long_url_is_kept(tmp_path):
     assert {item["url"] for item in items} == {url, other}
     finding = next(f for f in screening["findings"] if f["code"] == "ADVERSE_MEDIA_HITS")
     assert finding["url"] in (url, other)
+
+
+class TestGdeltQueryLength:
+    ENTITIES = [
+        {"entity_id": f"C0{i}", "kind": "company", "name": name, "aliases": []}
+        for i, name in enumerate(("Renta Ejemplo Banco", "Naviera Austral"), start=1)
+    ]
+
+    def _fetch(self, tmp_path, handler, *, max_chars=500, **client_options):
+        cfg = load_config_safe()
+        cfg["sources"]["news"]["gdelt"] = True
+        cfg["endpoints"]["gdelt"] = "https://fake.test/gdelt"
+        cfg["news"]["gdelt_min_interval_seconds"] = 0
+        cfg["news"]["gdelt_max_query_chars"] = max_chars
+        session = FakeSession(handler)
+        client = make_client(tmp_path, session=session, **client_options)
+        statuses: list = []
+        now = datetime(2026, 12, 17, tzinfo=UTC)
+        hits = ke.fetch_gdelt_news(
+            client, cfg, self.ENTITIES, ke.build_query_plan(self.ENTITIES, cfg), statuses, [], since_dt=now, now_dt=now,
+        )
+        queries = [parse_qs(urlsplit(call["url"]).query)["query"][0] for call in session.calls]
+        return hits, statuses[-1], queries, client
+
+    def test_long_query_is_split_and_the_limit_is_remembered(self, tmp_path):
+        def handler(url, headers, idx):
+            query = parse_qs(urlsplit(url).query)["query"][0]
+            if len(query) > 250:
+                return FakeResponse(200, b"Your query was too short or too long.\n")
+            return {"articles": []}
+
+        _, status, queries, _ = self._fetch(tmp_path, handler)
+        assert status["status"] == "ok" and "0 errores" in status["detail"]
+        rejected = [q for q in queries if len(q) > 250]
+        assert rejected == queries[:1]
+        for entity in self.ENTITIES:
+            sent = " ".join(q for q in queries[1:] if entity["name"] in q)
+            assert all(term in sent for term in ke.NEGATIVE_QUERY_TERMS[:40])
+
+    def test_gives_up_when_even_short_queries_are_rejected(self, tmp_path):
+        _, status, queries, _ = self._fetch(
+            tmp_path, lambda *a: FakeResponse(200, b"Your query was too short or too long."),
+        )
+        assert status["status"] == "unavailable" and len(queries) < 10
+
+    def test_transient_text_with_http_200_is_not_cached(self, tmp_path):
+        _, status, _, client = self._fetch(tmp_path, lambda *a: FakeResponse(200, b"Please limit requests"))
+        assert status["status"] == "unavailable"
+        assert client.used_cache_entries == {} and list(client.http_cache_dir.iterdir()) == []
+
+    def test_default_limit_avoids_the_rejection(self, tmp_path):
+        default = load_config_safe()["news"]["gdelt_max_query_chars"]
+        _, status, queries, _ = self._fetch(tmp_path, lambda *a: {"articles": []}, max_chars=default)
+        assert status["status"] == "ok" and max(map(len, queries)) <= 250
+
+    def test_sporadic_429_waits_and_recovers(self, tmp_path):
+        sleeps: list[float] = []
+
+        def handler(url, headers, idx):
+            return FakeResponse(429, b"Please limit requests") if idx < 3 else {"articles": []}
+
+        _, status, queries, _ = self._fetch(tmp_path, handler, max_chars=2000, retries=2, sleep_func=sleeps.append)
+        assert status["status"] == "ok" and sleeps == [20.0, 40.0, 60.0] and len(queries) == 5
+
+    def test_stops_after_exhausting_network_retries(self, tmp_path):
+        def handler(url, headers, idx):
+            raise TimeoutError("Read timed out")
+
+        _, status, queries, _ = self._fetch(tmp_path, handler, max_chars=250)
+        assert status["status"] == "unavailable" and len(queries) == 1 and "omitidas" in status["detail"]

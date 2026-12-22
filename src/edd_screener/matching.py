@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import Any
 
+from edd_screener.countries import country_code
 from edd_screener.identifiers import (
     MIN_ID_MATCH_LENGTH,
     build_identifier_record,
@@ -358,11 +359,15 @@ def compare_identifiers(
 
 
 def _jurisdiction_overlap(entity_countries: Iterable[str], entry_countries: Iterable[str]) -> bool | None:
-    ec = {fold_text(c).strip() for c in entity_countries if fold_text(c).strip()}
-    lc = {fold_text(c).strip() for c in entry_countries if fold_text(c).strip()}
-    if not ec or not lc:
+    """True si comparten pais, False si no, None si falta el dato o hay algun pais sin reconocer."""
+    # Un pais no reconocido se conserva como texto: puede coincidir literalmente, pero no contradice.
+    entity = {country_code(c) or fold_text(c).strip() for c in entity_countries if fold_text(c).strip()}
+    entry = {country_code(c) or fold_text(c).strip() for c in entry_countries if fold_text(c).strip()}
+    if entity & entry:
+        return True
+    if not entity or not entry or not all(country_code(c) for c in entity | entry):
         return None
-    return bool(ec & lc)
+    return False
 
 
 def evaluate_match_decision(

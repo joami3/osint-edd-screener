@@ -1,0 +1,12 @@
+{
+  "retries": 0,
+  "timeout_seconds": 5.0,
+  "endpoints": {
+    "un_sc": "https://fuente-caida.invalid/consolidated.xml"
+  },
+  "sources": {
+    "watchlists": {"ofac_sdn": false, "un_sc": true, "uk_ofsi": false, "eu_fsf": false, "opensanctions": false},
+    "news": {"gdelt": false, "newsapi": false},
+    "registry": {"gleif": false, "vies": false}
+  }
+}

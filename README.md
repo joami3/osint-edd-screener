@@ -1,5 +1,25 @@
 # osint-edd-screener
 
+[![CI](https://github.com/joami3/osint-edd-screener/actions/workflows/ci.yml/badge.svg)](https://github.com/joami3/osint-edd-screener/actions/workflows/ci.yml)
+
+> **In English:** a local, deterministic CLI that screens companies and related people against official sanctions lists (OFAC, UN, UK, EU), adverse media and corporate registries.
+> It is fail-closed: if a source is down or truncated, the result is "undetermined" (exit code 20), never "clean".
+> Every run records source hashes and can be replayed offline. It supports human review and makes no automated decisions (GDPR art. 22).
+
+Extracto de una corrida real del 2026-12-22 sobre Bank Melli Iran, una entidad que figura en listas oficiales ([resumen completo](examples/02_known_enforcement/resumen.md)):
+
+> - **Veredicto:** revisar — nivel crítico, 100.0/100
+> - **Hits duros:** 3; otras coincidencias en listas por revisar: 7
+> - **Fuentes degradadas o incompletas:** gdelt (unavailable)
+>
+> | Fuente | Entrada | Referencia | Coincidencia | Similitud |
+> |---|---|---|---|---:|
+> | eu_fsf | Bank Melli Iran | EU.13719.21 | exact | 100.0 |
+> | ofac_sdn | BANK MELLI IRAN | 25578 | exact | 100.0 |
+> | uk_ofsi | Bank Melli (alias: Bank Melli Iran) | INU0300 | exact | 100.0 |
+
+GDELT, la fuente de noticias, no respondió ese día: el informe lo declara y el proceso termina con código `20` aunque el resto de fuentes funcionara.
+
 Herramienta local de cribado OSINT y *Enhanced Due Diligence* (EDD) para sociedades, accionistas, directivos y entidades relacionadas. Consulta fuentes públicas y abiertas (listas oficiales de sanciones, watchlists, medios adversos, registros GLEIF/VIES, listas locales de jurisdicciones/debarment/supervisores y huella digital opcional), genera un informe estructurado y deja trazabilidad auditable de fuentes, estados y snapshots.
 
 Los resultados son **indicios para revisión humana**: una coincidencia por nombre no confirma identidad y la ausencia de resultados no equivale a ausencia de riesgo. No constituye asesoramiento legal ni toma decisiones automatizadas sobre personas (RGPD art. 22).
@@ -25,9 +45,8 @@ Versión 2.1.0 ([cambios](CHANGELOG.md)). Documentación: [puntuación](docs/sco
 - `src/edd_screener/`: paquete con módulos reutilizables:
   - `http_client.py`: cliente HTTP con caché condicional (ETag/If-Modified-Since), límites de tamaño, reintentos, modo offline y SHA-256.
   - `validation.py`: validación estricta de XML/CSV externos y detección de páginas HTML de error.
-  - `matching.py`, `identifiers.py`, `risk_rules.py`, `text_utils.py`, `models.py`: normalización, identificadores, reglas de riesgo, modelos y utilidades de saneamiento/hashing.
+  - `matching.py`, `identifiers.py`, `countries.py`, `risk_rules.py`, `text_utils.py`, `models.py`: normalización, identificadores, países, reglas de riesgo, modelos y utilidades de saneamiento/hashing.
   - `attribution.py`: cercanía entre una alerta de prensa y la entidad (`direct`, `ambiguous`, `article_level`). Orienta la revisión; no cambia la puntuación.
-  - `reranker.py`: contrato para conectar un reordenador externo. No incluye ninguno y la CLI no lo usa.
   - `manifest.py`: construcción de `run_manifest.json`.
   - `sources/`: adaptadores de `jurisdictions`, `debarment`, `supervisors` y `footprint`.
 - `scripts/replay_from_manifest.py`: verifica y repite una corrida sin red.
@@ -65,6 +84,8 @@ Ejemplo de ficha JSON standalone (`ficha.json`):
   "incorporation_date": "2020-01-01"
 }
 ```
+
+`country` admite el código ISO (`ES`) o el nombre en español o inglés (`España`, `Spain`). Si no se reconoce, el informe lo avisa y no compara la jurisdicción.
 
 Quickstart usando `config.example.json`:
 
@@ -148,7 +169,7 @@ python benchmark/run_name_benchmark.py
 | Reglas completas (`v3_full`), antes de ajustar | 0,853 | 0,119 | 0,941 | 0,765 |
 | `v3_full` después de ajustar, ***in-sample*** | 0,958 | 0,071 | 1,000 | 1,000 |
 
-La última fila se mide sobre los mismos titulares que motivaron el ajuste: **no es una estimación fuera de muestra**. La referencia prudente es la segunda. Detalle, límites conocidos y forma de ampliar el lote en [benchmark/README.md](benchmark/README.md).
+La última fila se mide sobre los mismos titulares que motivaron el ajuste: **no es una estimación fuera de muestra**. La referencia prudente es la segunda. El corpus no se publica porque asocia a personas reales con delitos; el [detalle](benchmark/README.md) explica los límites y cómo medir con un lote propio.
 
 Limitaciones conocidas:
 

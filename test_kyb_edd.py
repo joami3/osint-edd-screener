@@ -1423,6 +1423,8 @@ def _news_cfg():
     cfg = ke.load_config(None)
     cfg["sources"]["news"]["google_news_rss"] = False
     cfg["sources"]["news"]["bing_news_rss"] = False
+    cfg["news"]["gdelt_min_interval_seconds"] = 0  # sin esperas reales en los tests
+    cfg["news"]["gdelt_max_query_chars"] = 2000  # una sola consulta por nombre
     return cfg
 
 
@@ -2282,6 +2284,7 @@ class TestRunScreeningAndReports:
             "vies": "https://fake.test/vies",
         })
         cfg["contact"] = "edd@example.org"
+        cfg["news"]["gdelt_max_query_chars"] = 2000  # una sola consulta por nombre
         return cfg
 
     def _full_handler(self):

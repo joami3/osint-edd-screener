@@ -274,8 +274,15 @@ class HardenedHttpClient:
         allow_stale: bool = True,
         bypass_cache: bool | None = None,
         cache_namespace: str = "",
+        timeout: float | None = None,
+        retries: int | None = None,
+        rate_limit_delay: float | None = None,
     ) -> HttpResponse:
-        """Ejecuta peticion GET endurecida. Solo admite http/https."""
+        """Ejecuta peticion GET endurecida. Solo admite http/https.
+
+        `timeout` (conexion y lectura) y `retries` sustituyen a los valores del cliente. `rate_limit_delay`
+        es la espera tras un primer 429 sin Retry-After; crece en la misma cantidad con cada intento.
+        """
         del source
         now = float(self.now_func())
         now_iso = iso_utc(datetime.fromtimestamp(now, tz=UTC))
@@ -333,7 +340,8 @@ class HardenedHttpClient:
         full_request_url = url if not params else (
             url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
         )
-        attempts = self.retries + 1
+        attempts = (self.retries if retries is None else max(0, int(retries))) + 1
+        timeouts = (min(10.0, self.timeout), self.timeout) if timeout is None else (float(timeout), float(timeout))
         last_error = ""
         last_status = 0
         retryable_failure = False
@@ -345,7 +353,7 @@ class HardenedHttpClient:
                 resp = self.session.get(
                     full_request_url,
                     headers=req_headers,
-                    timeout=(min(10.0, self.timeout), self.timeout),
+                    timeout=timeouts,
                     stream=True,
                 )
                 status = int(getattr(resp, "status_code", 0) or 0)
@@ -405,6 +413,8 @@ class HardenedHttpClient:
                     retryable_failure = True
                     if attempt < attempts - 1:
                         delay = self._retry_after_seconds(resp)
+                        if delay is None and status == 429 and rate_limit_delay is not None:
+                            delay = rate_limit_delay * (attempt + 1)
                         if delay is None:
                             delay = self.backoff_base * (2 ** attempt)
                         self.sleep_func(min(max(delay, 0.0), 120.0))

@@ -4,7 +4,7 @@
 |---|---|---|
 | `run_benchmark.py` | `cases.json` (22 casos sintéticos) | Regresión básica de nombres y prensa |
 | `run_name_benchmark.py` | `name_matching_pairs.jsonl` (35 pares curados) | Fallos de `name_similarity` en casos difíciles, por umbral |
-| `run_ablation.py` | `adverse_media_real.jsonl` (76 titulares reales) | Efecto de cada regla de prensa adversa |
+| `run_ablation.py` | `adverse_media_real.jsonl` (76 titulares reales, [no publicado](#por-qué-no-se-publica-el-corpus)) | Efecto de cada regla de prensa adversa |
 
 Los dos primeros usan casos inventados para tensar el código: sus cifras no estiman el rendimiento real.
 
@@ -69,14 +69,20 @@ Los tres errores restantes exigen entender la frase. Una regla que los tapase oc
 - **Embargos.** Se detecta `embargan ... bienes`, no `embarga` ni `embargar`, que abundan en artículos divulgativos.
 - **Descartado:** `seized assets` (subastas, política sobre activos congelados) e `investigating` (también lo hacen periodistas, científicos o la propia entidad cribada).
 
-## Cómo ampliar `adverse_media_real.jsonl`
+### Por qué no se publica el corpus
+
+`adverse_media_real.jsonl` asocia a personas identificables con delitos, condenas y absoluciones. Son datos que el RGPD protege de forma reforzada (art. 10), y reunirlos en un fichero reutilizable va más allá de lo que hace falta para explicar una métrica. Además, los titulares pertenecen a sus medios.
+
+La consecuencia es que **las cifras de esta sección no se pueden reproducir desde un clon**: solo se puede comprobar el método. Para eso están el código de `run_ablation.py`, la plantilla con el formato y los tests de `test_risk_rules_regression.py`, que cubren los mismos patrones con frases inventadas. Con un lote propio, el mismo comando da las métricas equivalentes.
+
+## Cómo preparar un lote propio
 
 1. Copie el formato de `adverse_media_real.template.jsonl`: un objeto JSON por línea, sin `is_example`.
 2. Campos obligatorios: `text` (titular literal) y `expected_risk` (`true` o `false`). Recomendados: `id`, `language`, `url`, `published`, `note`.
 3. Etiquete **antes** de ejecutar el clasificador. `expected_risk` responde a: «¿el titular atribuye a alguien un hecho adverso, presunto o probado?».
 4. Busque equilibrio: cerca de la mitad sin riesgo, con casos difíciles (cumplimiento, absoluciones, archivo, `fine`, `default`, `wanted`), y español e inglés.
 5. Tome los titulares de búsquedas normales, no solo de fallos conocidos: si no, la medida sale sesgada.
-6. Los titulares nombran a personas: valore si el fichero debe publicarse en el repositorio.
+6. Guárdelo como `benchmark/adverse_media_real.jsonl`: git lo ignora para no publicar datos personales por error.
 
 ```bash
 python benchmark/run_ablation.py

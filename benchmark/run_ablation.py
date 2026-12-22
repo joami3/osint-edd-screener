@@ -84,6 +84,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT, help="JSONL etiquetado (por defecto, adverse_media_real.jsonl)")
     parser.add_argument("--include-examples", action="store_true", help="evalua tambien los casos con is_example: true")
     args = parser.parse_args(argv)
+    if args.input == DEFAULT_INPUT and not args.input.is_file():
+        print(
+            "El corpus real no se publica porque contiene datos personales (vease benchmark/README.md).\n"
+            "Aporte un lote propio con --input, o pruebe el script con la plantilla:\n"
+            "  python benchmark/run_ablation.py --input benchmark/adverse_media_real.template.jsonl --include-examples",
+            file=sys.stderr,
+        )
+        return 2
     try:
         cases = load_cases(args.input, include_examples=args.include_examples)
     except (OSError, ValueError) as exc:

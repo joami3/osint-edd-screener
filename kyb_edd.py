@@ -93,6 +93,7 @@ from edd_screener.attribution import (  # noqa: E402
     ATTRIBUTION_LEVELS,
     classify_attribution,
 )
+from edd_screener.countries import country_code  # noqa: E402
 from edd_screener.http_client import (  # noqa: E402
     HardenedHttpClient,
     HttpResponse,
@@ -303,6 +304,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "min_name_score": 80.0,
         "max_query_terms": 40,
         "gdelt_min_interval_seconds": 6.0,
+        "gdelt_timeout_seconds": 45.0,
+        "gdelt_rate_limit_delay_seconds": 20.0,
+        "gdelt_max_query_chars": 250,
         "rss_min_interval_seconds": 1.0,
         "google_news_editions": [
             {"hl": "es", "gl": "ES", "ceid": "ES:es"},
@@ -598,7 +602,7 @@ def build_negative_query(term: str, max_terms: int = 40, max_query_chars: int = 
     if not safe_term:
         return ""
     # Limites practicos de los proveedores: NewsAPI admite hasta 500 caracteres en `q` y
-    # GDELT DOC 2.0 rechaza URLs/consultas demasiado largas ("query was too short or too long").
+    # GDELT rechaza consultas mas cortas que eso: fetch_gdelt_news las divide con split_negative_query.
     # Se anaden terminos de forma incremental hasta agotar `max_terms` o los limites de longitud.
     max_terms = max(1, min(int(max_terms), len(NEGATIVE_QUERY_TERMS)))
     max_query_chars = max(120, int(max_query_chars))
@@ -614,6 +618,23 @@ def build_negative_query(term: str, max_terms: int = 40, max_query_chars: int = 
     if not terms:
         return f'"{safe_term}"'
     return prefix + " OR ".join(terms) + suffix
+
+
+def split_negative_query(term: str, max_terms: int, max_query_chars: int) -> List[str]:
+    """Reparte los terminos negativos en varias consultas de `max_query_chars` caracteres como maximo.
+
+    Cada consulta lleva al menos un termino, aunque el nombre ya agote el limite.
+    """
+    safe_term = norm_space(clean_text(term, 160).replace('"', " "))
+    if not safe_term:
+        return []
+    batches: List[List[str]] = [[]]
+    for t in NEGATIVE_QUERY_TERMS[:max(1, int(max_terms))]:
+        rendered = f'"{t}"' if " " in t else t
+        if batches[-1] and len(f'"{safe_term}" ({" OR ".join(batches[-1] + [rendered])})') > max_query_chars:
+            batches.append([])
+        batches[-1].append(rendered)
+    return [f'"{safe_term}" ({" OR ".join(batch)})' for batch in batches]
 
 
 # ---------------------------------------------------------------------------
@@ -898,6 +919,15 @@ class HttpClient(HardenedHttpClient):
             key = sha256_text((cache_namespace + "\n" if cache_namespace else "") + resp.url)
             self.used_cache_entries[key] = resp.sha256
         return resp
+
+    def discard(self, resp: HttpResponse, *, cache_namespace: str = "") -> None:
+        """Retira de la cache una respuesta 200 que no era valida, para no repetir el fallo hasta que caduque."""
+        if self.offline:
+            return
+        key = sha256_text((cache_namespace + "\n" if cache_namespace else "") + resp.url)
+        self.used_cache_entries.pop(key, None)
+        for path in self._cache_paths(key):
+            path.unlink(missing_ok=True)
 
 
 def add_source_status(
@@ -2743,11 +2773,11 @@ def _raw_hit(
 def _request_text(
     client: HttpClient, url: str, *, params: Optional[Dict[str, Any]] = None,
     headers: Optional[Dict[str, str]] = None, cache_ttl_hours: float = 12.0,
-    max_bytes: int = 8 * 1024 * 1024, cache_namespace: str = "",
+    max_bytes: int = 8 * 1024 * 1024, cache_namespace: str = "", **request_options: Any,
 ) -> Tuple[bytes, HttpResponse]:
     resp = client.request(
         url, params=params, headers=headers, cache_ttl_hours=cache_ttl_hours,
-        max_bytes=max_bytes, cache_namespace=cache_namespace,
+        max_bytes=max_bytes, cache_namespace=cache_namespace, **request_options,
     )
     if not resp.ok:
         raise SourceRequestError(f"HTTP {resp.status} {resp.error}".strip())
@@ -2801,6 +2831,12 @@ def _news_status_from_counts(ok_count: int, err_count: int) -> str:
     return "skipped"
 
 
+# GDELT responde 200 con este texto si la consulta excede su limite, que no esta documentado:
+# el 2026-12-22 rechazo una de 498 caracteres y acepto una de 241.
+GDELT_LENGTH_ERROR = "too short or too long"
+GDELT_MIN_QUERY_CHARS = 100
+
+
 def fetch_gdelt_news(
     client: HttpClient, cfg: Dict[str, Any], entities: Sequence[Dict[str, Any]],
     query_plan: Dict[str, List[Dict[str, str]]], statuses: List[Dict[str, Any]],
@@ -2824,51 +2860,75 @@ def fetch_gdelt_news(
     stale_any = False
     retrieved = ""
     aborted = False
+    query_limit = int(ncfg.get("gdelt_max_query_chars", 250))
+    max_terms = int(ncfg.get("max_query_terms", 40))
     for entity in entities:
         if aborted:
             break
         for q in query_plan.get(entity["entity_id"], []):
+            # Si GDELT rechaza un bloque por longitud, el limite se reduce a la mitad para el resto de la corrida.
+            pending = split_negative_query(q["name"], max_terms, query_limit)
+            while pending and not aborted:
+                query = pending.pop(0)
+                # Ventana anclada al inicio del dia UTC: URL estable durante el dia (cache/offline
+                # reutilizables). El exceso de antiguedad se filtra despues en screen_news.
+                params = {
+                    "query": query, "mode": "artlist", "maxrecords": max_results,
+                    "format": "json", "startdatetime": since_dt.strftime("%Y%m%d") + "000000",
+                    "sort": "hybridrel",
+                }
+                try:
+                    content, resp = _request_text(
+                        client, endpoint, params=params, cache_ttl_hours=ttl,
+                        max_bytes=8 * 1024 * 1024, cache_namespace="gdelt",
+                        # GDELT tarda en aceptar la conexion y da 429 esporadicos aunque se respete su ritmo.
+                        timeout=float(ncfg.get("gdelt_timeout_seconds", 45.0)), retries=client.retries * 2,
+                        rate_limit_delay=float(ncfg.get("gdelt_rate_limit_delay_seconds", 20.0)),
+                    )
+                    text = content.decode("utf-8-sig", errors="replace")
+                    smaller = min(query_limit, len(query)) // 2
+                    if GDELT_LENGTH_ERROR in text[:200] and smaller >= GDELT_MIN_QUERY_CHARS:
+                        query_limit = smaller
+                        pending = split_negative_query(q["name"], max_terms, query_limit)
+                        continue
+                    try:
+                        articles = parse_gdelt_json(text)
+                    except ValueError:
+                        # Un aviso de tasa o un error transitorio con HTTP 200 no debe quedar en cache.
+                        if GDELT_LENGTH_ERROR in text[:200]:
+                            pending = []  # el resto de bloques de este nombre fallaria igual
+                        else:
+                            client.discard(resp, cache_namespace="gdelt")
+                        raise
+                    from_cache_all = from_cache_all and resp.from_cache
+                    stale_any = stale_any or resp.stale
+                    if resp.fetched_at and resp.fetched_at > retrieved:
+                        retrieved = resp.fetched_at
+                    ok_count += 1
+                    for art in articles:
+                        dt = parse_utc_datetime(art.get("seendate"))
+                        hit = _raw_hit(
+                            entity["entity_id"], "gdelt", q["name"], art.get("title"), art.get("url"),
+                            published_at=_iso_or_empty(dt), snippet="", source_name=art.get("domain", ""),
+                            language=art.get("language", ""),
+                        )
+                        if hit is not None:
+                            hits.append(hit)
+                except Exception as exc:
+                    err_count += 1
+                    detail = safe_error(exc)
+                    errors.append(detail)
+                    # Tras agotar los reintentos, insistir con el resto solo alargaria la corrida.
+                    if "HTTP 429" in detail or "HTTP 403" in detail or ("HTTP 0" in detail and not client.offline):
+                        aborted = True
             if aborted:
                 break
-            # Ventana anclada al inicio del dia UTC: URL estable durante el dia (cache/offline
-            # reutilizables). El exceso de antiguedad se filtra despues en screen_news.
-            params = {
-                "query": q["query"], "mode": "artlist", "maxrecords": max_results,
-                "format": "json", "startdatetime": since_dt.strftime("%Y%m%d") + "000000",
-                "sort": "hybridrel",
-            }
-            try:
-                content, resp = _request_text(
-                    client, endpoint, params=params, cache_ttl_hours=ttl,
-                    max_bytes=8 * 1024 * 1024, cache_namespace="gdelt",
-                )
-                from_cache_all = from_cache_all and resp.from_cache
-                stale_any = stale_any or resp.stale
-                if resp.fetched_at and resp.fetched_at > retrieved:
-                    retrieved = resp.fetched_at
-                articles = parse_gdelt_json(content.decode("utf-8-sig", errors="replace"))
-                ok_count += 1
-                for art in articles:
-                    dt = parse_utc_datetime(art.get("seendate"))
-                    hit = _raw_hit(
-                        entity["entity_id"], "gdelt", q["name"], art.get("title"), art.get("url"),
-                        published_at=_iso_or_empty(dt), snippet="", source_name=art.get("domain", ""),
-                        language=art.get("language", ""),
-                    )
-                    if hit is not None:
-                        hits.append(hit)
-            except Exception as exc:
-                err_count += 1
-                detail = safe_error(exc)
-                errors.append(detail)
-                if "HTTP 429" in detail or "HTTP 403" in detail:
-                    aborted = True
     status = _news_status_from_counts(ok_count, err_count)
     detail = f"GDELT DOC 2.0: {ok_count} consultas correctas, {err_count} errores, {len(hits)} articulos"
     if errors:
         detail += f"; ultimo error: {clean_text(errors[-1], 160)}"
     if aborted:
-        detail += "; consultas restantes omitidas por limite de tasa/bloqueo"
+        detail += "; consultas restantes omitidas por limite de tasa, bloqueo o falta de respuesta"
     add_source_status(
         statuses, source="gdelt", category="news", status=status, detail=detail,
         items=len(hits), elapsed_ms=_elapsed_ms(start), from_cache=from_cache_all if ok_count else False,
@@ -3635,6 +3695,20 @@ def _looks_like_company_name(name: str) -> bool:
     return bool(tokens and tokens[-1] in LEGAL_SUFFIX_WORDS)
 
 
+def _entity_country(value: Any) -> str:
+    """Pais de una ficha como codigo de dos letras; "" si se da un nombre que no se reconoce."""
+    text = clean_text(value, 120)
+    # Los codigos se respetan tal cual: VIES usa prefijos no ISO como EL o XI.
+    return text.upper() if len(text) <= 2 else country_code(text)
+
+
+def _country_notes(value: Any) -> List[str]:
+    text = clean_text(value, 120)
+    if not text or country_code(text):
+        return []
+    return [f"País no reconocido en la ficha: '{text}'. No se compara la jurisdicción; use el código ISO de dos letras"]
+
+
 def _seed_company_record(obj: Any, context_role: str = "") -> Optional[Dict[str, Any]]:
     if isinstance(obj, str):
         obj = {"name": obj}
@@ -3668,8 +3742,9 @@ def _seed_company_record(obj: Any, context_role: str = "") -> Optional[Dict[str,
     incorporation_date = clean_text(obj.get("incorporation_date") or obj.get("fecha_constitucion") or "", 32)
     return {
         "kind": "company", "name": name, "aliases": aliases, "identifiers": identifiers,
-        "country": clean_text(obj.get("country") or obj.get("pais") or "", 2).upper(),
-        "domains": domains, "incorporation_date": incorporation_date, "roles": roles, "notes": [],
+        "country": _entity_country(obj.get("country") or obj.get("pais")),
+        "domains": domains, "incorporation_date": incorporation_date, "roles": roles,
+        "notes": _country_notes(obj.get("country") or obj.get("pais")),
     }
 
 
@@ -3720,7 +3795,8 @@ def _seed_person_record(obj: Any, context_role: str = "") -> Optional[Dict[str, 
         roles.append({"type": clean_text(obj.get("cargo") or obj.get("position"), 60), "company": "", "percentage": None})
     return {
         "kind": "person", "name": name, "aliases": aliases[:20], "identifiers": identifiers,
-        "country": clean_text(obj.get("country") or obj.get("pais") or "", 2).upper(), "roles": roles, "notes": [],
+        "country": _entity_country(obj.get("country") or obj.get("pais")), "roles": roles,
+        "notes": _country_notes(obj.get("country") or obj.get("pais")),
     }
 
 
@@ -3959,7 +4035,7 @@ def _merge_entity_records(
                 index[key] = pos
                 merged.append({
                     "kind": kind, "name": name, "aliases": [], "identifiers": [],
-                    "country": clean_text(item.get("country", ""), 2).upper(),
+                    "country": _entity_country(item.get("country")),
                     "domains": [], "incorporation_date": "",
                     "roles": [], "sources": [], "notes": [], "source_files": [],
                 })
@@ -3975,7 +4051,7 @@ def _merge_entity_records(
             target["aliases"] = target["aliases"][:20]
             target["identifiers"] = _dedupe_identifiers(list(target["identifiers"]) + list(item.get("identifiers") or []))
             if not target["country"] and item.get("country"):
-                target["country"] = clean_text(item.get("country"), 2).upper()
+                target["country"] = _entity_country(item.get("country"))
             raw_domains = item.get("domains") or []
             if isinstance(raw_domains, str):
                 raw_domains = [raw_domains]
