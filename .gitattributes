@@ -1,0 +1,2 @@
+# run_manifest.json registra el SHA-256 de este fichero: debe ser igual en Windows y Linux.
+src/edd_screener/risk_rules.py text eol=lf

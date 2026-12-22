@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   checks:
@@ -20,19 +22,25 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install dependencies
+      - name: Install
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: CLI entry point
+        run: cd "$RUNNER_TEMP" && osint-edd --help
+
       - name: Lint (ruff)
-        run: ruff check src benchmark test_kyb_edd.py
+        run: ruff check .
 
       - name: Type check (mypy)
         run: mypy
 
       - name: Tests (pytest)
-        run: pytest -q
+        run: pytest -q --tb=short
 
-      - name: Synthetic benchmark
-        run: python benchmark/run_benchmark.py
+      - name: Benchmarks (smoke)
+        run: |
+          python benchmark/run_benchmark.py
+          python benchmark/run_name_benchmark.py
+          python benchmark/run_ablation.py --input benchmark/adverse_media_real.template.jsonl --include-examples

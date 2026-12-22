@@ -35,3 +35,8 @@ tmp/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Salidas de examples/run_examples.py (pueden contener datos personales)
+examples/*/out/
+
+benchmark/adverse_media_real.jsonl

@@ -392,7 +392,9 @@ class TestTextUtils:
     def test_safe_url(self):
         assert ke.safe_url("https://example.com/a b(c)") == "https://example.com/a%20b%28c%29"
         assert ke.safe_url("javascript:alert(1)") == ""
-        assert ke.safe_url("https://example.com/x", 12).startswith("https://")
+        # Una URL que supera el limite se descarta: recortada llevaria a otro sitio.
+        assert ke.safe_url("https://example.com/x", 12) == ""
+        assert ke.safe_url("https://example.com/x", 21) == "https://example.com/x"
 
     def test_canonicalize_url(self):
         a = ke.canonicalize_url("HTTPS://WWW.Example.com:443/path/?b=2&utm_source=x&a=1&fbclid=z#frag")
@@ -883,7 +885,7 @@ class TestHttpClient:
         assert r1.ok and r1.status == 200 and r1.content == b"contenido"
         assert r1.from_cache is False and r1.stale is False and r1.fetched_at
         assert "q=acme" in r1.url
-        assert session.calls[0]["headers"]["User-Agent"].startswith("osint-edd-screener/2.0")
+        assert session.calls[0]["headers"]["User-Agent"].startswith(f"osint-edd-screener/{ke.SCREENER_VERSION} ")
         assert "contact: edd@example.org" in session.calls[0]["headers"]["User-Agent"]
         http_dir = tmp_path / "cache" / "http"
         bins = list(http_dir.glob("*.bin.gz"))
@@ -2663,7 +2665,8 @@ class TestCliMain:
             "--no-watchlists", "--no-news", "--no-registry", "--enable-public-rss",
         ])
         cap = capsys.readouterr()
-        assert rc == 0, cap.err
+        # Desactivar fuentes deja el nivel indeterminado: fail-closed, nunca 0.
+        assert rc == ke.EXIT_SOURCE_DEGRADED, cap.err
         assert "Cobertura completa: NO" in cap.out
         assert all(s.calls == 0 for s in sessions)
         report = json.loads((out / "edd_report.json").read_text(encoding="utf-8"))
@@ -2699,7 +2702,7 @@ class TestCliMain:
             "--no-watchlists", "--no-news", "--no-registry",
         ])
         cap = capsys.readouterr()
-        assert rc == 0, cap.err
+        assert rc == ke.EXIT_SOURCE_DEGRADED, cap.err  # sin fuentes: nivel indeterminado
         assert (out / "pipeline" / "analysis" / "analysis_bundle.json").is_file()
         report = json.loads((out / "edd_report.json").read_text(encoding="utf-8"))
         assert report["input"]["mode"] == "raw_documents"

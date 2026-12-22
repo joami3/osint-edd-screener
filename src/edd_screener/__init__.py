@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-__version__ = "2.0.0"
-RULES_VERSION = "2.0.0"
-PARSER_VERSION = "2.0.0"
+__version__ = "2.1.0"
+RULES_VERSION = "2.1.0"
+PARSER_VERSION = "2.1.0"
 
 EXIT_OK = 0
 EXIT_UNEXPECTED_ERROR = 1

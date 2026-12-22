@@ -15,11 +15,17 @@ CSV_FORMULA_START_CHARS = ("=", "+", "-", "@")
 CSV_DANGEROUS_LEADING_RAW = ("\t", "\r")
 
 
+# Letras latinas sin descomposicion NFKD: sin esta tabla partirian la palabra ("Smorrebrod", "Lodz").
+_UNDECOMPOSED_LETTERS = str.maketrans({
+    "ø": "o", "æ": "ae", "œ": "oe", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ß": "ss", "ı": "i",
+})
+
+
 def fold_text(value: Any) -> str:
     """Minusculas sin acentos para comparaciones deterministas."""
     if value is None:
         return ""
-    decomposed = unicodedata.normalize("NFKD", str(value).lower())
+    decomposed = unicodedata.normalize("NFKD", str(value).lower().translate(_UNDECOMPOSED_LETTERS))
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
@@ -34,7 +40,9 @@ def clean_text(value: Any, max_chars: int = 500) -> str:
     text = CONTROL_RE.sub("", text)
     text = re.sub(r"\s+", " ", text).strip()
     if max_chars > 0 and len(text) > max_chars:
-        text = text[: max_chars - 1].rstrip() + "..."
+        if max_chars <= 3:
+            return text[:max_chars]
+        text = text[: max_chars - 3].rstrip() + "..."
     return text
 
 
@@ -65,9 +73,22 @@ def is_http_url(url: str) -> bool:
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
 
 
-def safe_url(url: Any, max_chars: int = 1000) -> str:
-    text = clean_text(url, max_chars)
-    return text if is_http_url(text) else ""
+# Caracteres que romperian un enlace Markdown o HTML si llegaran sin codificar.
+_URL_UNSAFE = str.maketrans({
+    " ": "%20", "(": "%28", ")": "%29", "<": "%3C", ">": "%3E", '"': "%22", "'": "%27",
+})
+
+
+def safe_url(url: Any, max_chars: int = 2000) -> str:
+    """URL http(s) lista para enlazar, o "" si no es valida o supera `max_chars` (0 = sin limite).
+
+    Nunca se recorta: una URL cortada lleva a otro sitio o a ninguno.
+    """
+    text = clean_text(url, max_chars=0)
+    if not is_http_url(text):
+        return ""
+    text = text.translate(_URL_UNSAFE)
+    return "" if 0 < max_chars < len(text) else text
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -103,6 +124,8 @@ def normalize_domain(raw: str) -> str:
             value = urllib.parse.urlsplit(value).netloc.lower()
         except ValueError:
             return ""
+    else:
+        value = re.split(r"[?#/]", value, maxsplit=1)[0]
     value = value.split("@")[-1]
     value = value.split(":")[0]
     value = value.split("/")[0]
@@ -110,6 +133,12 @@ def normalize_domain(raw: str) -> str:
     if value.startswith("www."):
         value = value[4:]
     if not value or "." not in value:
+        return ""
+    try:
+        value = value.encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""
+    if len(value) > 253:
         return ""
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", value):
         return ""

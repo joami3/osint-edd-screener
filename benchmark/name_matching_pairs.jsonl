@@ -1,0 +1,35 @@
+{"id": "NM01", "kind": "company", "name_a": "Talleres Aurora S.L.", "name_b": "TALLERES AURORA SOCIEDAD LIMITADA", "expected_match": true, "category": "sufijo", "note": "Sufijo abreviado y desarrollado"}
+{"id": "NM02", "kind": "company", "name_a": "Norvik Shipping Ltd.", "name_b": "Norvik Shipping Limited", "expected_match": true, "category": "sufijo", "note": "Ltd y Limited"}
+{"id": "NM03", "kind": "company", "name_a": "Brenta Costruzioni S.p.A.", "name_b": "Brenta Costruzioni SpA", "expected_match": true, "category": "sufijo", "note": "Sufijo con puntos"}
+{"id": "NM04", "kind": "company", "name_a": "Kessler Maschinenbau GmbH & Co. KG", "name_b": "Kessler Maschinenbau GmbH", "expected_match": true, "category": "sufijo", "note": "Forma juridica compuesta (KG)"}
+{"id": "NM05", "kind": "company", "name_a": "Lumen Trading FZE", "name_b": "Lumen Trading", "expected_match": true, "category": "sufijo", "note": "Sufijo de zona franca no contemplado"}
+{"id": "NM06", "kind": "company", "name_a": "OOO Severny Veter", "name_b": "Severny Veter LLC", "expected_match": true, "category": "sufijo", "note": "Forma juridica rusa antepuesta"}
+{"id": "NM07", "kind": "company", "name_a": "Aurora, S.L.", "name_b": "Aurora S.A.", "expected_match": false, "category": "sufijo", "note": "Mismo nombre y distinta forma juridica: posible transformacion societaria", "review_justified": true}
+{"id": "NM08", "kind": "company", "name_a": "Construcción y Diseño Peñalver S.A.", "name_b": "Construccion y Diseno Penalver SA", "expected_match": true, "category": "tildes", "note": "Tildes y ene"}
+{"id": "NM09", "kind": "person", "name_a": "Íñigo Muñoz Ibáñez", "name_b": "Inigo Munoz Ibanez", "expected_match": true, "category": "tildes", "note": "Tildes y ene en persona"}
+{"id": "NM10", "kind": "person", "name_a": "Jürgen Müller", "name_b": "Juergen Mueller", "expected_match": true, "category": "tildes", "note": "Umlaut transcrito como ue"}
+{"id": "NM11", "kind": "company", "name_a": "Smørrebrød Import ApS", "name_b": "Smorrebrod Import ApS", "expected_match": true, "category": "tildes", "note": "La o barrada no se descompone en NFKD"}
+{"id": "NM12", "kind": "company", "name_a": "L'Étoile du Nord SARL", "name_b": "LEtoile du Nord", "expected_match": true, "category": "tildes", "note": "Apostrofo que parte el token"}
+{"id": "NM13", "kind": "person", "name_a": "Aleksandr Volkov", "name_b": "Alexander Volkov", "expected_match": true, "category": "transliteracion", "note": "Variante de transliteracion rusa"}
+{"id": "NM14", "kind": "person", "name_a": "Sergey Morozov", "name_b": "Sergei Morozov", "expected_match": true, "category": "transliteracion", "note": "Terminacion -ey y -ei"}
+{"id": "NM15", "kind": "person", "name_a": "Yevgeny Orlov", "name_b": "Evgeny Orlov", "expected_match": true, "category": "transliteracion", "note": "Inicial distinta"}
+{"id": "NM16", "kind": "person", "name_a": "Mohammed Al Rashidi", "name_b": "Muhammad Al-Rashidi", "expected_match": true, "category": "transliteracion", "note": "Variante de transliteracion arabe"}
+{"id": "NM17", "kind": "person", "name_a": "Abdulrahman Haddad", "name_b": "Abd al-Rahman Haddad", "expected_match": true, "category": "transliteracion", "note": "Nombre compuesto separado"}
+{"id": "NM18", "kind": "person", "name_a": "Chen Weiming", "name_b": "Wei-Ming Chen", "expected_match": true, "category": "transliteracion", "note": "Orden y guion en nombre chino"}
+{"id": "NM19", "kind": "person", "name_a": "José Antonio Vidal Serra", "name_b": "J. A. Vidal Serra", "expected_match": true, "category": "abreviatura", "note": "Dos iniciales"}
+{"id": "NM20", "kind": "person", "name_a": "María del Carmen Soto Rey", "name_b": "Mª Carmen Soto Rey", "expected_match": true, "category": "abreviatura", "note": "Abreviatura espanola de Maria"}
+{"id": "NM21", "kind": "company", "name_a": "International Metals Trading Co.", "name_b": "Intl Metals Trading", "expected_match": true, "category": "abreviatura", "note": "International abreviado"}
+{"id": "NM22", "kind": "company", "name_a": "Banco Atlántico de Fomento", "name_b": "BAF", "expected_match": true, "category": "abreviatura", "note": "Solo acronimo"}
+{"id": "NM23", "kind": "company", "name_a": "Hermanos Quiroga S.L.", "name_b": "Hnos. Quiroga SL", "expected_match": true, "category": "abreviatura", "note": "Hermanos abreviado"}
+{"id": "NM24", "kind": "person", "name_a": "Carlos Ruiz", "name_b": "Carlos Ruiz Ferrer", "expected_match": true, "category": "abreviatura", "note": "Segundo apellido omitido"}
+{"id": "NM25", "kind": "company", "name_a": "Vega Global Holdings Ltd", "name_b": "Orion Global Holdings Ltd", "expected_match": false, "category": "generico", "note": "Solo coinciden terminos genericos"}
+{"id": "NM26", "kind": "company", "name_a": "Delta Capital Group", "name_b": "Sigma Capital Group", "expected_match": false, "category": "generico", "note": "Solo coinciden terminos genericos"}
+{"id": "NM27", "kind": "company", "name_a": "Pacific Global Trading Group", "name_b": "Atlantic Global Trading Group", "expected_match": false, "category": "generico", "note": "Tres tokens genericos y uno distintivo"}
+{"id": "NM28", "kind": "company", "name_a": "Global Holdings", "name_b": "Zenit Global Holdings", "expected_match": false, "category": "generico", "note": "Nombre formado solo por terminos genericos"}
+{"id": "NM29", "kind": "company", "name_a": "Capital Group", "name_b": "Nordic Capital Group", "expected_match": false, "category": "generico", "note": "Nombre formado solo por terminos genericos"}
+{"id": "NM30", "kind": "company", "name_a": "Horizon Investment Partners", "name_b": "Horizon Capital Partners", "expected_match": false, "category": "generico", "note": "Mismo token distintivo, sociedad distinta"}
+{"id": "NM31", "kind": "company", "name_a": "Titan Group", "name_b": "Titan Holdings", "expected_match": false, "category": "generico", "note": "Mismo token distintivo con calificador distinto"}
+{"id": "NM32", "kind": "person", "name_a": "Marta López García", "name_b": "Marta López Garrido", "expected_match": false, "category": "homonimo", "note": "Segundo apellido distinto"}
+{"id": "NM33", "kind": "person", "name_a": "Antonio García Pérez", "name_b": "Antonio Pérez García", "expected_match": false, "category": "homonimo", "note": "Apellidos invertidos: posible error de registro u homonimo", "review_justified": true}
+{"id": "NM34", "kind": "company", "name_a": "Iberia Solar Energía", "name_b": "Iberia Solar Ingeniería", "expected_match": false, "category": "homonimo", "note": "Actividad distinta"}
+{"id": "NM35", "kind": "company", "name_a": "Marina Holdings", "name_b": "Marino Holdings", "expected_match": false, "category": "homonimo", "note": "Una letra de diferencia"}

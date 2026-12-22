@@ -17,9 +17,10 @@ from typing import Any
 
 import requests
 
+from edd_screener import __version__
 from edd_screener.text_utils import clean_text, is_http_url, iso_utc, sha256_bytes, sha256_text
 
-DEFAULT_USER_AGENT = "osint-edd-screener/2.0 (Enhanced Due Diligence; public OSINT screening)"
+DEFAULT_USER_AGENT = f"osint-edd-screener/{__version__} (Enhanced Due Diligence; public OSINT screening)"
 SECRET_QUERY_PARAMS = frozenset({"api_key", "apikey", "access_key", "secret", "subscription-key", "subscriptionkey"})
 
 

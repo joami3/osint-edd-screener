@@ -47,7 +47,8 @@ confirma identidad y la ausencia de resultados no equivale a ausencia de riesgo.
 No constituye asesoramiento legal ni una decision automatizada (RGPD art. 22).
 
 Codigos de salida: 0 limpio, 1 error inesperado, 2 error CLI/entrada/config,
-10 alertas para revision humana, 20 fuente degradada/incompleta (fail-closed).
+10 alertas para revision humana, 20 fuente degradada/incompleta o nivel
+indeterminado (fail-closed).
 """
 
 import argparse
@@ -70,7 +71,6 @@ import unicodedata
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -88,6 +88,11 @@ from edd_screener import (  # noqa: E402
     RULES_VERSION,
     __version__ as SCREENER_VERSION,
 )
+from edd_screener.attribution import (  # noqa: E402
+    ARTICLE_LEVEL,
+    ATTRIBUTION_LEVELS,
+    classify_attribution,
+)
 from edd_screener.http_client import (  # noqa: E402
     HardenedHttpClient,
     HttpResponse,
@@ -102,6 +107,8 @@ from edd_screener.manifest import build_run_manifest  # noqa: E402
 from edd_screener.matching import (  # noqa: E402
     compare_identifiers,
     evaluate_match_decision,
+    name_similarity,
+    name_tokens,
 )
 from edd_screener.risk_rules import (  # noqa: E402
     NEGATIVE_QUERY_TERMS as _CORE_NEGATIVE_QUERY_TERMS,
@@ -125,7 +132,9 @@ from edd_screener.sources.supervisors import (  # noqa: E402
     FcaWarningsAdapter,
 )
 from edd_screener.text_utils import (  # noqa: E402
+    fold_text,
     normalize_domain,
+    safe_url,
     sanitize_csv_cell,
 )
 from edd_screener.validation import (  # noqa: E402
@@ -171,6 +180,7 @@ CATEGORY_LABELS = {
     "regulatory_enforcement": "actuación regulatoria/sanción administrativa",
     "insolvency": "insolvencia",
     "labor_human_rights": "derechos laborales/humanos",
+    "labor_dispute": "conflicto laboral",
     "environmental": "incidente medioambiental",
     "investigation": "investigación judicial",
     "legal_accusations": "acusaciones/imputaciones",
@@ -183,6 +193,11 @@ CATEGORY_LABELS = {
     "regulatory": "regulatorio",
     "watchlist": "watchlist",
 }
+ATTRIBUTION_LABELS = {
+    "direct": "directa",
+    "ambiguous": "ambigua",
+    "article_level": "solo a nivel de artículo",
+}
 EU_COUNTRIES = {
     "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "EL",
     "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI",
@@ -193,10 +208,6 @@ LEGAL_SUFFIX_WORDS = {
     "llc", "ltd", "limited", "inc", "incorporated", "corp", "corporation", "plc", "gmbh",
     "ag", "bv", "nv", "sarl", "srl", "spa", "sapa", "sociedad", "anonima", "anonimas",
     "limitada", "limitadas", "unipersonal", "co", "company", "llp", "lp", "pte", "pty",
-}
-NAME_STOPWORDS = {
-    "de", "del", "la", "las", "los", "el", "y", "e", "en", "con", "para", "por", "the",
-    "of", "and", "for", "a", "an", "und", "et", "da", "do", "dos", "das",
 }
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 HTML_BLOCK_RE = re.compile(r"(?is)<(script|style)[^>]*>.*?</\1\s*>")
@@ -315,13 +326,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 # Utilidades de texto y saneamiento
 # ---------------------------------------------------------------------------
 
-def fold_text(value: Any) -> str:
-    """Minusculas sin acentos para comparaciones deterministas."""
-    text = "" if value is None else str(value)
-    decomposed = unicodedata.normalize("NFKD", text.lower())
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-
-
 def norm_space(value: Any) -> str:
     return re.sub(r"\s+", " ", "" if value is None else str(value)).strip()
 
@@ -372,17 +376,8 @@ def is_http_url(url: Any) -> bool:
     return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
 
 
-def safe_url(url: Any, max_chars: int = 2000) -> str:
-    text = clean_text(url, max_chars)
-    if not is_http_url(text):
-        return ""
-    text = text.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
-    text = text.replace("<", "%3C").replace(">", "%3E").replace('"', "%22").replace("'", "%27")
-    return text
-
-
 def md_link(url: Any, label: Any = None) -> str:
-    safe = safe_url(url)
+    safe = safe_url(url, 0)
     text = md_escape(label if label not in (None, "") else (safe or url or ""))
     if not safe:
         return text
@@ -463,7 +458,7 @@ def parse_utc_datetime(value: Any) -> Optional[datetime]:
 
 
 def canonicalize_url(url: Any) -> str:
-    raw = clean_text(url, 2000)
+    raw = clean_text(url)
     if not raw:
         return ""
     try:
@@ -567,118 +562,6 @@ def clean_company_suffix(name: str, max_chars: int = 200) -> str:
     return result or clean_text(name, max_chars)
 
 
-def name_tokens(name: str, kind: str = "company") -> List[str]:
-    folded = fold_text(collapse_dotted_abbrev(clean_text(name, 300)))
-    tokens = re.findall(r"[a-z0-9]+", folded)
-    tokens = [t for t in tokens if t not in NAME_STOPWORDS]
-    if kind == "company":
-        stripped = list(tokens)
-        while stripped and stripped[-1] in LEGAL_SUFFIX_WORDS:
-            stripped.pop()
-        if stripped:
-            tokens = stripped
-    return tokens
-
-
-def _tokens_compatible(a: str, b: str, allow_initial: bool = True) -> bool:
-    if a == b:
-        return True
-    if not allow_initial:
-        return False
-    if len(a) == 1 and len(b) > 1 and b.startswith(a):
-        return True
-    if len(b) == 1 and len(a) > 1 and a.startswith(b):
-        return True
-    return False
-
-
-def _greedy_token_match(tokens_a: Sequence[str], tokens_b: Sequence[str], allow_initial: bool = False) -> Tuple[int, bool]:
-    remaining = list(tokens_b)
-    matched = 0
-    used_initial = False
-    for tok in tokens_a:
-        idx = next((i for i, other in enumerate(remaining) if other == tok), -1)
-        if idx >= 0:
-            remaining.pop(idx)
-            matched += 1
-            continue
-        if allow_initial and len(tok) == 1:
-            idx = next((i for i, other in enumerate(remaining) if len(other) > 1 and other.startswith(tok)), -1)
-            if idx >= 0:
-                remaining.pop(idx)
-                matched += 1
-                used_initial = True
-    return matched, used_initial
-
-
-def name_similarity(name_a: str, name_b: str, kind: str = "company") -> Tuple[float, str]:
-    """Similitud conservadora de nombres (0-100) y etiqueta exact/strong/partial/none."""
-    ta = name_tokens(name_a, kind)
-    tb = name_tokens(name_b, kind)
-    if not ta or not tb:
-        return 0.0, "none"
-    joined_a = " ".join(ta)
-    joined_b = " ".join(tb)
-    if joined_a == joined_b:
-        return 100.0, "exact"
-    if len(ta) == 1 and len(tb) == 1:
-        # Un unico token solo admite coincidencia exacta (ya comprobada).
-        return 0.0, "none"
-    if set(ta) == set(tb):
-        return 97.0, "exact"
-    smaller, larger = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
-    if len(smaller) >= 2 or (len(smaller) == 1 and len(smaller[0]) >= 5):
-        matched, used_initial = _greedy_token_match(smaller, larger, allow_initial=True)
-        if matched == len(smaller):
-            if len(smaller) == len(larger):
-                # Mismo numero de tokens con iniciales o equivalencias.
-                score = 93.0 if used_initial else 91.0
-                return score, "strong"
-            ratio = len(smaller) / float(len(larger))
-            score = round(min(87.5, 80.0 + 8.0 * ratio + (1.5 if used_initial else 0.0)), 1)
-            return score, "partial"
-        # Coincidencia parcial con todos menos uno (solo nombres de 3+ tokens).
-        if len(smaller) >= 3 and matched >= len(smaller) - 1:
-            ratio = len(smaller) / float(len(larger))
-            return round(min(84.5, 78.0 + 6.0 * ratio + (1.0 if used_initial else 0.0)), 1), "partial"
-    # Similitud difusa token a token (solo con >=2 tokens y tokens de longitud razonable).
-    if len(smaller) >= 2 and min(len(t) for t in smaller) >= 3:
-        total = 0.0
-        used = [False] * len(larger)
-        for tok in smaller:
-            best = 0.0
-            best_idx = -1
-            for i, other in enumerate(larger):
-                if used[i]:
-                    continue
-                if tok == other:
-                    r = 1.0
-                elif len(tok) >= 4 and len(other) >= 4 and tok[:1] == other[:1]:
-                    r = SequenceMatcher(None, tok, other).ratio()
-                else:
-                    r = 0.0
-                if r > best:
-                    best = r
-                    best_idx = i
-            if best >= 0.85 and best_idx >= 0:
-                used[best_idx] = True
-                total += best
-            elif len(smaller) >= 3 and len(tok) >= 4:
-                # Permite un unico token no coincidente si el resto es muy alto.
-                total += 0.0
-            else:
-                total = 0.0
-                break
-        avg = total / len(smaller)
-        coverage = (len(smaller) / float(len(larger))) ** 0.25
-        score = round(100.0 * avg * coverage, 1)
-        if score >= 90.0:
-            return min(score, 92.0), "strong"
-        if score >= 82.0:
-            return score, "partial"
-    return 0.0, "none"
-
-
 def exceeds_risk_threshold(score: float, label: str) -> bool:
     return score >= 80.0 and label in ("exact", "strong", "partial")
 
@@ -690,39 +573,6 @@ def exceeds_risk_threshold(score: float, label: str) -> bool:
 
 RISK_RULES: List[Tuple[str, str, List[str]]] = _CORE_RISK_RULES
 NEGATIVE_QUERY_TERMS: List[str] = _CORE_NEGATIVE_QUERY_TERMS
-
-
-def _fold_with_map(text: str) -> Tuple[str, List[int], List[int]]:
-    folded_chars: List[str] = []
-    starts: List[int] = []
-    ends: List[int] = []
-    for idx, ch in enumerate(text):
-        decomposed = unicodedata.normalize("NFKD", ch.lower())
-        for part in decomposed:
-            if unicodedata.combining(part):
-                continue
-            folded_chars.append(part)
-            starts.append(idx)
-            ends.append(idx + 1)
-    return "".join(folded_chars), starts, ends
-
-
-def _compile_risk_patterns() -> List[Tuple[re.Pattern, str, str, str, int]]:
-    compiled: List[Tuple[re.Pattern, str, str, str, int]] = []
-    seen: Set[Tuple[str, str]] = set()
-    for order, (category, severity, keywords) in enumerate(RISK_RULES):
-        for kw in keywords:
-            folded = fold_text(kw).strip()
-            if not folded or (folded, category) in seen:
-                continue
-            seen.add((folded, category))
-            body = re.escape(folded).replace(r"\ ", r"\s+")
-            pattern = re.compile(rf"(?<![a-z0-9]){body}(?:s|es)?(?![a-z0-9])")
-            compiled.append((pattern, folded, category, severity, order))
-    return compiled
-
-
-RISK_PATTERNS = _compile_risk_patterns()
 
 
 def classify_risk_text(text: str) -> List[Dict[str, Any]]:
@@ -1039,6 +889,15 @@ class HttpClient(HardenedHttpClient):
             now_func=now_func or _now_epoch,
             bypass_cache=bypass_cache,
         )
+        self.used_cache_entries: Dict[str, str] = {}
+
+    def request(self, url: str, *, cache_namespace: str = "", **kwargs: Any) -> HttpResponse:
+        """Anota clave de cache y SHA-256 de cada respuesta usada, para poder verificar un replay."""
+        resp = super().request(url, cache_namespace=cache_namespace, **kwargs)
+        if resp.ok and resp.sha256:
+            key = sha256_text((cache_namespace + "\n" if cache_namespace else "") + resp.url)
+            self.used_cache_entries[key] = resp.sha256
+        return resp
 
 
 def add_source_status(
@@ -2063,7 +1922,7 @@ def make_raw_finding(
         "entity_name": entity.get("name") if entity else None,
         "entity_kind": entity.get("kind") if entity else None,
         "source": clean_text(source, 100),
-        "url": safe_url(url, 1000),
+        "url": safe_url(url, 0),
         "retrieved_at": clean_text(retrieved_at, 40),
         "requires_human_review": bool(requires_human_review),
     }
@@ -2617,7 +2476,7 @@ def _flatten_prop(value: Any) -> List[str]:
             out.extend(_flatten_prop(item))
         return out
     if isinstance(value, dict):
-        for k, v in value.items():
+        for v in value.values():
             out.extend(_flatten_prop(v))
         return out
     text = clean_text(value, 200)
@@ -2860,7 +2719,8 @@ def _raw_hit(
     entity_id: str, source: str, query_name: str, title: Any, url: Any,
     published_at: Any = "", snippet: Any = "", source_name: Any = "", language: Any = "",
 ) -> Optional[Dict[str, Any]]:
-    safe = safe_url(url, 2000)
+    # Sin limite: una URL vacia descartaria la noticia.
+    safe = safe_url(url, 0)
     if not safe:
         return None
     clean_title = strip_html(title, 320)
@@ -3161,7 +3021,7 @@ def fetch_bing_rss_news(
     markets = [clean_text(m, 20) for m in (ncfg.get("bing_markets") or ["es-ES"]) if clean_text(m, 20)][:3]
     if not markets:
         markets = ["es-ES"]
-    client.set_min_interval("bing.com/news", float(ncfg.get("rss_min_interval_seconds", 1.0)))
+    client.set_min_interval("bing.com", float(ncfg.get("rss_min_interval_seconds", 1.0)))
     start = _monotonic()
     ok_count = err_count = 0
     errors: List[str] = []
@@ -3367,7 +3227,7 @@ def fetch_custom_feeds(
                 retrieved = resp.fetched_at
             for item in parsed_items:
                 dt = parse_utc_datetime(item.get("pub_date"))
-                safe = safe_url(item.get("link", ""), 2000)
+                safe = safe_url(item.get("link", ""), 0)
                 title = strip_html(item.get("title", ""), 320)
                 if not safe or not title:
                     continue
@@ -3437,12 +3297,40 @@ def name_in_text_match(entity: Dict[str, Any], title: str, snippet: str = "") ->
     return best
 
 
+def attribution_names(entity: Dict[str, Any]) -> List[str]:
+    """Nombres a localizar en el texto: nombre, alias y, en sociedades, sin sufijo juridico."""
+    names = [str(n) for n in [entity.get("name", "")] + list(entity.get("aliases") or []) if n]
+    if entity.get("kind") == "company":
+        names.extend(clean_company_suffix(n) for n in list(names))
+    return dedupe_strings(names, 80)
+
+
+def attribute_news_alert(text: str, matches: Sequence[Dict[str, Any]], entity: Dict[str, Any]) -> Dict[str, Any]:
+    """Atribucion mas fuerte entre las alertas de severidad maxima del texto (orientativa, no puntua)."""
+    names = attribution_names(entity)
+    best: Dict[str, Any] = {**classify_attribution(text, names, 0, 0), "alert_keyword": None}
+    top = [m for m in matches if m["severity"] == matches[0]["severity"]]
+    for idx, match in enumerate(top):
+        cand = {
+            **classify_attribution(text, names, int(match["start"]), int(match["end"])),
+            "alert_keyword": match["keyword"],
+        }
+        if idx == 0 or _attribution_rank(cand["level"]) < _attribution_rank(best["level"]):
+            best = cand
+    return best
+
+
+def _attribution_rank(level: Any) -> int:
+    return ATTRIBUTION_LEVELS.index(level) if level in ATTRIBUTION_LEVELS else len(ATTRIBUTION_LEVELS)
+
+
 def classify_news_hit(raw: Dict[str, Any], entity: Dict[str, Any]) -> Dict[str, Any]:
     """Clasifica un resultado de noticias y lo normaliza como item del informe."""
     title = strip_html(raw.get("title", ""), 320)
     snippet = strip_html(raw.get("snippet", ""), 500)
     combined = clean_text(f"{title}. {snippet}" if snippet else title, 1200)
-    matches = classify_risk_text(f"{title} {snippet}")
+    # Mismo texto que el extracto: el punto entre titular y entradilla separa frases y los offsets coinciden.
+    matches = classify_risk_text(combined)
     if matches:
         top = matches[0]
         category = top["category"]
@@ -3458,13 +3346,14 @@ def classify_news_hit(raw: Dict[str, Any], entity: Dict[str, Any]) -> Dict[str, 
         excerpt = clean_text(combined, 340)
     pub_dt = parse_utc_datetime(raw.get("published_at"))
     name_match = name_in_text_match(entity, title, snippet)
+    attribution = attribute_news_alert(combined, matches, entity)
     return {
         "entity_id": entity["entity_id"],
         "source": clean_text(raw.get("source", ""), 60),
         "sources": [clean_text(raw.get("source", ""), 60)],
         "query_names": [clean_text(raw.get("query_name", ""), 200)] if raw.get("query_name") else [],
         "title": title,
-        "url": safe_url(raw.get("url", ""), 2000),
+        "url": safe_url(raw.get("url", ""), 0),
         "domain": clean_text(raw.get("domain", ""), 200),
         "source_name": clean_text(raw.get("source_name", ""), 120),
         "published_at": _iso_or_empty(pub_dt),
@@ -3478,6 +3367,8 @@ def classify_news_hit(raw: Dict[str, Any], entity: Dict[str, Any]) -> Dict[str, 
         "risk_keywords": keywords,
         "excerpt": excerpt,
         "name_match": name_match,
+        "attribution_confidence": attribution["level"],
+        "attribution_detail": attribution,
         "requires_human_review": True,
     }
 
@@ -3583,7 +3474,12 @@ def screen_news(
                     existing["published_at"] = item["published_at"]
                     existing["published_date"] = item["published_date"]
                     existing["date_unknown"] = False
-                if SEVERITY_ORDER[item["severity"]] < SEVERITY_ORDER[existing["severity"]]:
+                sev_new, sev_old = SEVERITY_ORDER[item["severity"]], SEVERITY_ORDER[existing["severity"]]
+                stronger = _attribution_rank(item["attribution_confidence"]) < _attribution_rank(existing["attribution_confidence"])
+                if sev_new < sev_old or (sev_new == sev_old and stronger):
+                    existing["attribution_confidence"] = item["attribution_confidence"]
+                    existing["attribution_detail"] = item["attribution_detail"]
+                if sev_new < sev_old:
                     existing["severity"] = item["severity"]
                     existing["category"] = item["category"]
                     existing["excerpt"] = item["excerpt"]
@@ -4700,8 +4596,9 @@ def run_screening(
         for st in statuses
         if st.get("status") in ("degraded", "incomplete", "unavailable", "partial")
     ]
+    effective_complete = screening_complete and not degraded_sources
     coverage = {
-        "screening_complete": bool(screening_complete and not degraded_sources),
+        "screening_complete": bool(effective_complete),
         "watchlist_coverage_ok": watch_ok,
         "official_watchlist_sources_ok": official_ok_sources,
         "news_coverage_ok": news_ok,
@@ -4709,7 +4606,7 @@ def run_screening(
         "note": (
             "Cobertura completa (fail-closed): todas las listas oficiales de sanciones habilitadas respondieron 'ok', "
             "la cobertura de noticias es suficiente y no hay fuentes degradadas/parciales."
-            if (screening_complete and not degraded_sources) else
+            if effective_complete else
             "Cobertura incompleta: la ausencia de resultados no permite descartar riesgo; se requiere revision humana y ampliar fuentes."
         ),
     }
@@ -4801,6 +4698,8 @@ def run_screening(
                         "sources": it.get("sources"), "published_date": it.get("published_date"),
                         "category": it.get("category"), "severity": it.get("severity"),
                         "excerpt": it.get("excerpt"), "risk_keywords": it.get("risk_keywords"),
+                        "attribution_confidence": it.get("attribution_confidence"),
+                        "attribution_detail": it.get("attribution_detail"),
                         "requires_human_review": True,
                     }
                     for it in news_items[:10]
@@ -4849,7 +4748,7 @@ def run_screening(
                 "raw_total": raw_total,
                 "capped_total": total,
             },
-            "screening_complete": bool(screening_complete and not degraded_sources),
+            "screening_complete": bool(effective_complete),
             "coverage": {"watchlist_ok": watch_ok, "news_ok": news_ok},
             "watchlist_matches": compact_matches,
             "adverse_media": {
@@ -4884,7 +4783,7 @@ def run_screening(
             {"companies_omitted": trunc_c, "persons_omitted": trunc_p},
             source="kyb_edd", requires_human_review=True,
         ))
-    if not screening_complete or degraded_sources:
+    if not effective_complete:
         missing: List[str] = []
         if not watch_ok:
             missing.append("ninguna fuente oficial de sanciones/watchlist respondio correctamente")
@@ -4935,7 +4834,7 @@ def run_screening(
     entity_scores = [float(e["risk_score"]) for e in entities_out]
     overall_score = round(max(entity_scores), 1) if entity_scores else 0.0
     overall_level = risk_level_from_score(overall_score)
-    if not screening_complete and overall_score < 40.0:
+    if not effective_complete and overall_score < 40.0:
         overall_level = "undetermined"
     entities_by_level = {"critical": 0, "high": 0, "medium": 0, "low": 0}
     for entity_out in entities_out:
@@ -4962,7 +4861,7 @@ def run_screening(
         "risk_score": overall_score,
         "risk_level": overall_level,
         "risk_level_label": RISK_LEVEL_LABELS.get(overall_level, overall_level),
-        "screening_complete": screening_complete and not degraded_sources,
+        "screening_complete": effective_complete,
         "watchlist_coverage_ok": watch_ok,
         "official_watchlist_sources_ok": official_ok_sources,
         "news_coverage_ok": news_ok,
@@ -5128,7 +5027,7 @@ def build_report(
             "opensanctions_key_configured": bool(clean_text((cfg.get("api_keys") or {}).get("opensanctions", ""), 200)),
             "newsapi_key_configured": bool(clean_text((cfg.get("api_keys") or {}).get("newsapi", ""), 200)),
             "local_watchlist_files": len(cfg.get("sources", {}).get("watchlists", {}).get("local_files") or []),
-            "custom_feeds": len(((cfg.get("news") or {}).get("custom_feeds") or [])),
+            "custom_feeds": len((cfg.get("news") or {}).get("custom_feeds") or []),
             "max_companies": int(cfg.get("max_companies", 25)),
             "max_persons": int(cfg.get("max_persons", 50)),
         },
@@ -5297,6 +5196,103 @@ def _render_finding_details_md(finding: Dict[str, Any]) -> List[str]:
     return out
 
 
+def triage_verdict(overall: Dict[str, Any]) -> str:
+    """Veredicto de triaje: limpio | revisar | indeterminado. Nunca `limpio` con cobertura incompleta."""
+    if int(overall.get("hard_hits_count") or 0) > 0:
+        return "revisar"
+    if overall.get("risk_level") == "undetermined":
+        return "indeterminado"
+    if int(overall.get("alert_count") or 0) > 0 or float(overall.get("risk_score") or 0.0) >= 20.0:
+        return "revisar"
+    return "limpio" if overall.get("screening_complete") else "indeterminado"
+
+
+def _executive_checks(report: Dict[str, Any], incomplete: Sequence[str], alerts: Sequence[Tuple[str, Dict[str, Any]]]) -> List[str]:
+    """Hasta tres verificaciones manuales, solo con datos presentes en el informe."""
+    findings = [f for f in report.get("findings") or [] if isinstance(f, dict)]
+    checks: List[str] = []
+    lists = [f for f in findings if f.get("classification") == "watchlist_match"]
+    lists.sort(key=lambda f: f.get("bucket") != "hard_hit")
+    if lists:
+        top = lists[0]
+        det = top.get("details") or {}
+        ref = clean_text(det.get("entry_reference", ""), 60)
+        checks.append(
+            f"Cotejar la identidad de «{clean_text(top.get('entity_name'), 80)}» con la entrada "
+            f"«{clean_text(det.get('entry_primary_name'), 80)}» de {clean_text(top.get('source'), 40)}"
+            + (f" (ref. {ref})" if ref else "")
+            + (f"; hay {len(lists)} coincidencias en listas" if len(lists) > 1 else "")
+        )
+    if incomplete:
+        checks.append("Repetir o cubrir por otra vía: " + clean_text(", ".join(incomplete), 240))
+    if alerts:
+        name, item = min(alerts, key=lambda pair: (
+            _attribution_rank(pair[1].get("attribution_confidence")),
+            SEVERITY_ORDER.get(str(pair[1].get("severity")), 9),
+        ))
+        checks.append(
+            f"Leer «{clean_text(item.get('title'), 100)}» ({clean_text(item.get('domain'), 60) or 'dominio n/d'}, "
+            f"{item.get('published_date') or 'sin fecha'}) y confirmar si la alerta se refiere a «{clean_text(name, 80)}»"
+        )
+    others = [
+        f for f in findings
+        if f.get("classification") not in ("watchlist_match", "adverse_media", "coverage_gap")
+        and f.get("severity") in ("critical", "high", "medium")
+    ]
+    checks.extend(f"Revisar {f.get('finding_id')}: {clean_text(f.get('summary'), 140)}" for f in others)
+    if not checks:
+        entities = report.get("entities") or [{}]
+        checks.append(
+            f"Confirmar que «{clean_text(entities[0].get('name'), 80)}» es la entidad correcta"
+            + (f" (y las otras {len(entities) - 1} cribadas)" if len(entities) > 1 else "")
+        )
+    return checks[:3]
+
+
+def render_executive_card(report: Dict[str, Any]) -> List[str]:
+    """Ficha ejecutiva (maximo 12 lineas), derivada solo de los datos de la corrida."""
+    overall = report.get("overall") or {}
+    coverage = report.get("coverage") or {}
+    findings = [f for f in report.get("findings") or [] if isinstance(f, dict)]
+    alerts: List[Tuple[str, Dict[str, Any]]] = []
+    unclassified = 0
+    for ent in report.get("entities") or []:
+        for item in (ent.get("adverse_media") or {}).get("items") or []:
+            if item.get("risk_keywords"):
+                alerts.append((str(ent.get("name", "")), item))
+            else:
+                unclassified += 1
+    by_level = {
+        level: sum(1 for _, it in alerts if it.get("attribution_confidence") == level) for level in ATTRIBUTION_LEVELS
+    }
+    incomplete = dedupe_strings(
+        f"{st.get('source')} ({st.get('status')})" for st in report.get("sources") or []
+        if st.get("status") in ("degraded", "incomplete", "unavailable", "partial")
+    )
+    if not overall.get("screening_complete") and not incomplete:
+        if not coverage.get("watchlist_coverage_ok"):
+            incomplete.append("listas oficiales (sin ninguna activa)")
+        if not coverage.get("news_coverage_ok"):
+            incomplete.append("noticias (sin ninguna activa)")
+    hard = int(overall.get("hard_hits_count") or 0)
+    soft = sum(1 for f in findings if f.get("classification") == "watchlist_match" and f.get("bucket") != "hard_hit")
+    lines = [
+        "## Ficha ejecutiva (triaje humano)",
+        "",
+        f"- **Veredicto:** {triage_verdict(overall)} — nivel {md_escape(overall.get('risk_level_label', 'n/d'))}, "
+        f"{md_escape(overall.get('risk_score', 0))}/100",
+        f"- **Hits duros:** {hard}; otras coincidencias en listas por revisar: {soft}",
+        f"- **Alertas de prensa por atribución:** {len(alerts)} ("
+        + ", ".join(f"{ATTRIBUTION_LABELS[level]}: {count}" for level, count in by_level.items())
+        + f"); resultados sin término de riesgo: {unclassified}",
+        f"- **Fuentes degradadas o incompletas:** {md_escape(', '.join(incomplete)) if incomplete else 'ninguna'}",
+        "- **Verificaciones manuales pendientes:**",
+    ]
+    lines.extend(f"  {i}. {md_escape(check)}" for i, check in enumerate(_executive_checks(report, incomplete, alerts), 1))
+    lines.append("")
+    return lines
+
+
 def render_markdown(report: Dict[str, Any]) -> str:
     overall = report.get("overall") or {}
     coverage = report.get("coverage") or {}
@@ -5304,6 +5300,7 @@ def render_markdown(report: Dict[str, Any]) -> str:
     add = lines.append
     add("# Informe OSINT / Enhanced Due Diligence (EDD)")
     add("")
+    lines.extend(render_executive_card(report))
     add(f"- **Generado:** {md_escape(report.get('generated_at', ''))}")
     add(f"- **Version de la herramienta:** {md_escape(report.get('report_version', EDD_VERSION))}")
     inp = report.get("input") or {}
@@ -5510,6 +5507,11 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 add(f"  - Coincidencia de nombre en el texto: {md_escape(nm.get('label', 'none'))} "
                     f"(título: {'si' if nm.get('in_title') else 'no'}, texto: {'si' if nm.get('in_text') else 'no'}); "
                     f"consulta: {md_escape(', '.join(item.get('query_names') or []) or 'n/d')}")
+                if item.get("risk_keywords"):
+                    level = str(item.get("attribution_confidence") or ARTICLE_LEVEL)
+                    cue = (item.get("attribution_detail") or {}).get("third_party_cue")
+                    add(f"  - Atribución de la alerta a la entidad: {md_escape(ATTRIBUTION_LABELS.get(level, level))}"
+                        + (f" (indicio de tercero: '{md_escape(cue)}')" if cue else ""))
         add("")
         add("#### Registro mercantil / fiscal (GLEIF / VIES)")
         add("")
@@ -5620,7 +5622,7 @@ def render_findings_csv(report: Dict[str, Any]) -> str:
             "entity_kind": sanitize_csv_cell(clean_text(f.get("entity_kind") or "", 20)),
             "source": sanitize_csv_cell(clean_text(f.get("source", ""), 100)),
             "summary": sanitize_csv_cell(clean_text(f.get("summary", ""), 500)),
-            "url": sanitize_csv_cell(safe_url(f.get("url", ""), 1000)),
+            "url": sanitize_csv_cell(safe_url(f.get("url", ""), 0)),
             "retrieved_at": sanitize_csv_cell(clean_text(f.get("retrieved_at", ""), 40)),
             "requires_human_review": "true" if f.get("requires_human_review", True) else "false",
             "details_json": sanitize_csv_cell(json.dumps(
@@ -5632,7 +5634,7 @@ def render_findings_csv(report: Dict[str, Any]) -> str:
 
 
 def compute_exit_code(report: Dict[str, Any]) -> int:
-    """Calcula el codigo de salida determinista: 20 degradada/incompleta > 10 alertas > 0 limpio."""
+    """Codigo de salida determinista: 20 degradada o nivel indeterminado > 10 alertas > 0 limpio."""
     overall = report.get("overall") or {}
     degraded = overall.get("degraded_sources") or []
     sources = report.get("sources") or []
@@ -5640,7 +5642,8 @@ def compute_exit_code(report: Dict[str, Any]) -> int:
         isinstance(st, dict) and st.get("status") in ("degraded", "incomplete", "unavailable")
         for st in sources
     )
-    if any_degraded:
+    # `undetermined` cubre tambien las fuentes desactivadas a proposito (--no-news, --no-watchlists).
+    if any_degraded or overall.get("risk_level") == "undetermined":
         return EXIT_SOURCE_DEGRADED
     if int(overall.get("alert_count") or 0) > 0 or int(overall.get("hard_hits_count") or 0) > 0:
         return EXIT_ALERTS_FOUND
@@ -5649,7 +5652,48 @@ def compute_exit_code(report: Dict[str, Any]) -> int:
     return EXIT_OK
 
 
-def write_reports(report: Dict[str, Any], output_dir: Path, *, cache_dir: Optional[Path] = None, exit_code: Optional[int] = None) -> Dict[str, Any]:
+def build_replay_info(args: argparse.Namespace, cfg: Dict[str, Any], cache_dir: Path, client: HttpClient) -> Dict[str, Any]:
+    """Datos para repetir la corrida sin red: argumentos, hashes de entradas y de la cache usada.
+
+    Solo guarda rutas y hashes: nunca el contenido de la configuracion, que puede incluir claves.
+    """
+    def file_ref(raw: Any) -> Optional[Dict[str, Any]]:
+        if not clean_text(raw):
+            return None
+        path = Path(str(raw)).resolve()
+        return {"path": str(path), "sha256": sha256_file(path)}
+
+    sources = cfg.get("sources") or {}
+    local_files = [
+        value for section in ("jurisdictions", "debarment", "supervisors")
+        for key, value in (sources.get(section) or {}).items() if key.endswith("_file")
+    ]
+    watch_files = (sources.get("watchlists") or {}).get("local_files") or []
+    local_files.extend([watch_files] if isinstance(watch_files, str) else watch_files)
+    return {
+        "input": file_ref(args.input),
+        "entities": file_ref(args.entities),
+        "config": file_ref(args.config),
+        "company": args.company,
+        "flags": {
+            "no_news": bool(args.no_news),
+            "no_watchlists": bool(args.no_watchlists),
+            "no_registry": bool(args.no_registry),
+            "enable_public_rss": bool(args.enable_public_rss),
+            "enable_footprint": bool(args.enable_footprint),
+        },
+        "since_days": args.since_days,
+        "max_news_per_entity": args.max_news_per_entity,
+        "cache_dir": str(cache_dir.resolve()),
+        "local_files": [ref for ref in map(file_ref, local_files) if ref],
+        "http_cache": [{"key": k, "sha256": v} for k, v in sorted(client.used_cache_entries.items())],
+    }
+
+
+def write_reports(
+    report: Dict[str, Any], output_dir: Path, *, cache_dir: Optional[Path] = None,
+    exit_code: Optional[int] = None, replay: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Escribe edd_report.json/md, edd_findings.csv, edd_manifest.json y run_manifest.json."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -5682,6 +5726,7 @@ def write_reports(report: Dict[str, Any], output_dir: Path, *, cache_dir: Option
         output_dir=str(output_dir),
         cache_dir=str(cache_dir) if cache_dir is not None else clean_text(paths.get("cache_dir", ""), 500),
         exit_code=resolved_exit,
+        replay=replay,
     ))
     write_utf8(output_dir / "run_manifest.json", json.dumps(run_manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     manifest = {
@@ -5747,7 +5792,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Codigos de salida: 0 limpio, 1 error inesperado, 2 error CLI/entrada, 10 alertas para revision, "
-            "20 fuente degradada/incompleta (fail-closed). Aviso: resultados sujetos a revision humana (RGPD art. 22)."
+            "20 fuente degradada/incompleta o nivel indeterminado (fail-closed). Aviso: resultados sujetos a revision humana (RGPD art. 22)."
         ),
     )
     parser.add_argument("--input", default=None, help="Ficha JSON standalone, analysis_bundle.json, documento o carpeta KYB")
@@ -5756,9 +5801,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--entities", help="JSON con ficha estructurada (company, companies, persons, shareholders, directors)")
     parser.add_argument("--company", help="Nombre de sociedad adicional a cribar")
     parser.add_argument("--offline", action="store_true", default=None, help="Solo usa la cache local (no realiza peticiones de red)")
+    parser.add_argument("--as-of", default=None, help="Fija la fecha de la corrida (ISO 8601 UTC) para repetirla; exige --offline")
     parser.add_argument("--refresh", action="store_true", default=False, help="Ignora la cache fresca y fuerza la consulta a las fuentes")
-    parser.add_argument("--no-news", action="store_true", default=False, help="Omite la busqueda de noticias (cobertura incompleta)")
-    parser.add_argument("--no-watchlists", action="store_true", default=False, help="Omite listas de sanciones/watchlists (cobertura incompleta)")
+    parser.add_argument("--no-news", action="store_true", default=False, help="Omite la busqueda de noticias (cobertura incompleta: codigo 20 si no hay riesgo alto)")
+    parser.add_argument("--no-watchlists", action="store_true", default=False, help="Omite listas de sanciones/watchlists (cobertura incompleta: codigo 20 si no hay riesgo alto)")
     parser.add_argument("--no-registry", action="store_true", default=False, help="Omite la verificacion en registros GLEIF/VIES")
     parser.add_argument("--enable-public-rss", action="store_true", default=False, help="Activa Google News RSS y Bing News RSS")
     parser.add_argument("--enable-footprint", action="store_true", default=False, help="Activa comprobaciones RDAP, DNS (MX/NS/DMARC) y crt.sh")
@@ -5802,6 +5848,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.enable_footprint:
         cfg.setdefault("sources", {}).setdefault("footprint", {})["enabled"] = True
     offline = bool(cfg.get("offline")) if args.offline is None else bool(args.offline)
+    now_dt = datetime.now(timezone.utc)
+    if args.as_of is not None:
+        as_of = parse_utc_datetime(args.as_of)
+        if as_of is None or not offline:
+            print("Error: --as-of requiere una fecha ISO 8601 valida y --offline", file=sys.stderr)
+            return EXIT_INPUT_ERROR
+        now_dt = as_of
     output_dir = Path(args.output)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (
         Path(str(cfg["cache_dir"])) if clean_text(cfg.get("cache_dir", ""), 500) else output_dir / "cache"
@@ -5832,6 +5885,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             offline=offline,
             contact=clean_text(cfg.get("contact", ""), 160),
             bypass_cache=bool(args.refresh),
+            now_func=now_dt.timestamp if args.as_of is not None else None,
         )
         screening = run_screening(
             client, cfg, prepared,
@@ -5839,8 +5893,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             enabled_news=not args.no_news,
             enabled_registry=not args.no_registry,
             since_days=since_days,
-            now_dt=datetime.now(timezone.utc),
+            now_dt=now_dt,
         )
+        replay = build_replay_info(args, cfg, cache_dir, client)
         client.close()
         client = None
         report = build_report(
@@ -5848,7 +5903,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cache_dir=str(cache_dir), flags=flags,
         )
         exit_code = compute_exit_code(report)
-        write_reports(report, output_dir, cache_dir=cache_dir, exit_code=exit_code)
+        write_reports(report, output_dir, cache_dir=cache_dir, exit_code=exit_code, replay=replay)
     except EddInputError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_INPUT_ERROR

@@ -3,8 +3,8 @@
 Fuentes verificadas:
 - U.S. Consolidated Screening List (CSL):
   Portal de descarga: https://www.trade.gov/consolidated-screening-list
-  API oficial (requiere clave gratuita subscription-key de developer.trade.gov):
-  https://data.trade.gov/consolidated_screening_list/v1/search
+  Solo se admite el fichero completo (CSV o JSON) como snapshot local. La API de busqueda pagina los
+  resultados y no se consulta: sin busqueda completa por entidad daria una cobertura aparente.
   Licencia: dominio publico del Gobierno de EE. UU. (ITA Terms of Service).
 - Banco Mundial (entidades inhabilitadas):
   Portal oficial: https://documents.worldbank.org/en/projects-operations/procurement/debarred-firms
@@ -20,7 +20,6 @@ from __future__ import annotations
 import csv
 import io
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
@@ -45,6 +44,9 @@ def parse_us_csl_payload(data: bytes) -> list[dict[str, Any]]:
         rows = payload.get("results", []) if isinstance(payload, dict) else payload
         if not isinstance(rows, list):
             raise ValueError("JSON CSL sin lista 'results'")
+        total = payload.get("total") if isinstance(payload, dict) else None
+        if isinstance(total, int) and total > len(rows):
+            raise ValueError(f"CSL truncado: {len(rows)} de {total} registros (use el fichero completo, no una pagina de la API)")
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -182,10 +184,9 @@ class UsCslAdapter(SourceAdapter):
     name = "us_csl"
     category = "debarment"
     official_url = "https://www.trade.gov/consolidated-screening-list"
-    api_url = "https://data.trade.gov/consolidated_screening_list/v1/search"
     license_note = "Public U.S. Government Data (ITA Terms of Service)."
     default_min_records = 1
-    supports_remote_fetch = True
+    supports_remote_fetch = False
 
     def load(
         self,
@@ -197,6 +198,7 @@ class UsCslAdapter(SourceAdapter):
         expected_sha256: str = "",
         config: dict[str, Any] | None = None,
     ) -> AdapterResult:
+        del client, offline
         t0 = time.monotonic()
         if local_file is not None:
             path = Path(local_file)
@@ -246,90 +248,44 @@ class UsCslAdapter(SourceAdapter):
                 entries=entries,
             )
 
-        api_key = ((config or {}).get("api_keys") or {}).get("us_csl") or os.environ.get("CSL_API_KEY", "")
-        query = (config or {}).get("query") or ""
-        if not api_key:
+        if not ((config or {}).get("api_keys") or {}).get("us_csl"):
             return AdapterResult(
                 status=SourceStatus(
                     source=self.name,
                     category=self.category,
                     status="disabled",
-                    detail="sin --local-file ni CSL_API_KEY configurada (requerida para API data.trade.gov)",
+                    detail="sin fichero local configurado (us_csl_file)",
                     url=self.official_url,
                     retrieved_at=iso_utc(),
                 )
             )
-        if client is None or offline:
-            return AdapterResult(
-                status=SourceStatus(
-                    source=self.name,
-                    category=self.category,
-                    status="disabled",
-                    detail="modo offline sin archivo local CSL",
-                    url=self.api_url,
-                    retrieved_at=iso_utc(),
-                )
-            )
-        resp = client.request(
-            self.api_url,
-            params={"name": query, "size": 50} if query else {"size": 50},
-            headers={"subscription-key": str(api_key)},
+        # Una clave configurada indica que se espera cobertura CSL: no darla es una degradacion, no una omision.
+        detail = (
+            "US CSL sin cobertura: la busqueda por API no esta implementada; "
+            "descargue el fichero completo y configurelo en sources.debarment.us_csl_file"
         )
-        if not resp.ok:
-            return AdapterResult(
-                status=SourceStatus(
-                    source=self.name,
-                    category=self.category,
-                    status="degraded",
-                    detail=resp.error or f"HTTP {resp.status}",
-                    url=self.api_url,
-                    http_status=resp.status,
-                    retrieved_at=resp.fetched_at or iso_utc(),
-                ),
-                findings=[
-                    Finding(
-                        code="SOURCE_UNAVAILABLE",
-                        severity="medium",
-                        classification="coverage_gap",
-                        bucket="coverage_gap",
-                        reason_codes=("SOURCE_UNAVAILABLE",),
-                        summary=f"U.S. CSL no disponible: {resp.error or resp.status}",
-                        source=self.name,
-                        url=self.api_url,
-                        retrieved_at=resp.fetched_at or iso_utc(),
-                    )
-                ],
-            )
-        try:
-            entries = parse_us_csl_payload(resp.content)
-        except ValueError as exc:
-            return AdapterResult(
-                status=SourceStatus(
-                    source=self.name,
-                    category=self.category,
-                    status="degraded",
-                    detail=clean_text(str(exc), 240),
-                    url=self.api_url,
-                    http_status=resp.status,
-                    retrieved_at=resp.fetched_at or iso_utc(),
-                    snapshot_sha256=resp.sha256,
-                )
-            )
         return AdapterResult(
             status=SourceStatus(
                 source=self.name,
                 category=self.category,
-                status="ok",
-                detail="U.S. CSL API consultada",
-                items=len(entries),
-                elapsed_ms=int((time.monotonic() - t0) * 1000),
-                from_cache=resp.from_cache,
-                url=self.api_url,
-                http_status=resp.status,
-                retrieved_at=resp.fetched_at or iso_utc(),
-                snapshot_sha256=resp.sha256,
+                status="unavailable",
+                detail=detail,
+                url=self.official_url,
+                retrieved_at=iso_utc(),
             ),
-            entries=entries,
+            findings=[
+                Finding(
+                    code="SOURCE_UNAVAILABLE",
+                    severity="medium",
+                    classification="coverage_gap",
+                    bucket="coverage_gap",
+                    reason_codes=("SOURCE_UNAVAILABLE",),
+                    summary=detail,
+                    source=self.name,
+                    url=self.official_url,
+                    retrieved_at=iso_utc(),
+                )
+            ],
         )
 
 

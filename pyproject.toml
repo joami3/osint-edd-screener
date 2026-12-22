@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "osint-edd-screener"
-version = "2.0.0"
+version = "2.1.0"
 description = "Auditable, fail-closed OSINT and AML/sanctions Enhanced Due Diligence screener"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,12 +23,17 @@ dev = [
 [project.scripts]
 osint-edd = "kyb_edd:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+# kyb_edd.py vive en la raiz y el paquete en src/: se declaran ambos para que el comando `osint-edd`
+# funcione tanto con `pip install .` como con `pip install -e .`.
+[tool.setuptools]
+py-modules = ["kyb_edd"]
+packages = ["edd_screener", "edd_screener.sources"]
+package-dir = {"edd_screener" = "src/edd_screener"}
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
-testpaths = ["tests", "test_kyb_edd.py"]
+testpaths = ["."]
+python_files = ["test_*.py"]
 addopts = "-ra"
 
 [tool.ruff]
@@ -40,10 +45,16 @@ src = ["src", "."]
 select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501"]
 
+# Deuda heredada de kyb_edd.py: anotaciones typing.List/Optional, orden de imports y `raise` sin `from`.
+# No afecta al comportamiento; corregirla exige un cambio masivo aparte.
+[tool.ruff.lint.per-file-ignores]
+"kyb_edd.py" = ["B904", "I001", "UP006", "UP017", "UP035", "UP045"]
+
+# kyb_edd.py queda fuera: arrastra errores de tipado heredados (vease CHANGELOG.md).
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"
-packages = ["edd_screener"]
+files = ["src/edd_screener", "scripts", "benchmark", "examples"]
 ignore_missing_imports = true
 warn_unused_ignores = true
 disallow_untyped_defs = true

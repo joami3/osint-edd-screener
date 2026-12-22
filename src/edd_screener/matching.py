@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Any
 
 from edd_screener.identifiers import (
@@ -36,6 +37,36 @@ NAME_STOPWORDS: frozenset[str] = frozenset({
     "de", "del", "la", "las", "los", "el", "y", "e", "en", "con", "para", "por", "the",
     "of", "and", "for", "a", "an", "und", "et", "da", "do", "dos", "das",
 })
+
+# Palabras frecuentes en razones sociales: compartirlas no indica que dos sociedades sean la misma.
+GENERIC_COMPANY_WORDS: frozenset[str] = frozenset({
+    "global", "international", "internacional", "worldwide", "holding", "holdings", "group", "grupo",
+    "capital", "trading", "trade", "commercial", "comercial", "investment", "investments", "inversion",
+    "inversiones", "partners", "partner", "associates", "asociados", "ventures", "enterprise", "enterprises",
+    "empresa", "empresas", "industries", "industrias", "management", "gestion", "consulting", "consultants",
+    "consultores", "consultoria", "services", "service", "servicios", "servicio", "solutions", "soluciones",
+    "systems", "sistemas", "finance", "financial", "financiera", "compania",
+})
+
+# Abreviaturas habituales en registros y listas.
+COMPANY_ABBREVIATIONS: dict[str, str] = {
+    "hnos": "hermanos", "hno": "hermanos", "cia": "compania", "intl": "international",
+    "bros": "brothers", "assoc": "associates", "mgmt": "management", "svcs": "services",
+}
+
+PERSON_ABBREVIATIONS: dict[str, str] = {
+    "ma": "maria", "fco": "francisco", "fca": "francisca", "ant": "antonio",
+    "mohd": "mohammed", "muhd": "mohammed",
+}
+
+# Particulas de dos o tres letras que no deben leerse como iniciales.
+_NAME_PARTICLES = frozenset({
+    "al", "el", "bin", "ben", "ibn", "abu", "van", "von", "der", "den", "di", "du", "le", "lo",
+})
+
+# Puntuaciones por debajo del umbral por defecto (80): se informan, pero no generan coincidencia.
+CONFLICT_SCORE = 76.0
+GENERIC_ONLY_SCORE = 60.0
 
 
 @dataclass(frozen=True)
@@ -98,85 +129,196 @@ def token_jaccard(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> float:
     return len(sa & sb) / float(len(sa | sb))
 
 
-def _greedy_token_match(tokens_a: Sequence[str], tokens_b: Sequence[str], allow_initial: bool = False) -> tuple[int, bool]:
-    remaining = list(tokens_b)
-    matched = 0
-    used_initial = False
-    for tok in tokens_a:
-        idx = next((i for i, other in enumerate(remaining) if other == tok), -1)
-        if idx >= 0:
-            remaining.pop(idx)
-            matched += 1
+# Equivalencias de transliteracion, aplicadas a los dos nombres antes de comparar tokens distintos.
+_TRANSLITERATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pattern), replacement) for pattern, replacement in (
+        (r"ks", "x"), (r"ph", "f"), (r"kh", "h"), (r"q", "k"), (r"ck", "k"), (r"c(?![eihy])", "k"),
+        (r"ff$", "v"), (r"w", "v"), (r"ou", "u"), (r"oo", "u"), (r"ee", "i"), (r"y", "i"),
+        (r"^ie", "e"), (r"(.)\1+", r"\1"),
+    )
+)
+_VOWELS_RE = re.compile(r"[aeiou]")
+_DOTTED_INITIALS_RE = re.compile(r"(?<![a-z0-9])(?:[a-z]\.\s*)+")
+
+
+@lru_cache(maxsize=65536)
+def _transliteration_key(token: str) -> str:
+    for pattern, replacement in _TRANSLITERATION_RULES:
+        token = pattern.sub(replacement, token)
+    return token
+
+
+@lru_cache(maxsize=65536)
+def _token_quality(a: str, b: str, person: bool) -> float:
+    """Parecido entre dos tokens: 1.0 iguales, 0.0 distintos, intermedio si parecen variantes."""
+    if a == b:
+        return 1.0
+    if person and (a in PERSON_ABBREVIATIONS) != (b in PERSON_ABBREVIATIONS):
+        expanded = [PERSON_ABBREVIATIONS.get(tok, tok) for tok in (a, b)]
+        return min(0.95, _token_quality(expanded[0], expanded[1], person))
+    if min(len(a), len(b)) < 4:
+        return 0.0
+    key_a, key_b = _transliteration_key(a), _transliteration_key(b)
+    if key_a == key_b:
+        return 0.95
+    # Mas de una letra de diferencia de longitud suele ser otra palabra (Martin / Martinez).
+    if key_a[:1] != key_b[:1] or abs(len(key_a) - len(key_b)) > 1:
+        return 0.0
+    first, second = sorted((key_a, key_b))  # ratio() no es simetrico
+    ratio = SequenceMatcher(None, first, second).ratio()
+    if ratio >= 0.85:
+        return ratio
+    # En nombres de persona las vocales varian segun la transcripcion (Mohamed / Muhammad).
+    consonants = _VOWELS_RE.sub("", key_a)
+    if person and len(consonants) >= 4 and consonants == _VOWELS_RE.sub("", key_b) and len(key_a) == len(key_b):
+        return 0.87
+    return 0.0
+
+
+def _comparison_tokens(name: str, kind: str) -> list[str]:
+    """Tokens de `name_tokens`, con las iniciales separadas (personas) o las abreviaturas desarrolladas (sociedades)."""
+    if kind == "company":
+        return [COMPANY_ABBREVIATIONS.get(tok, tok) for tok in name_tokens(name, kind)]
+    text = fold_text(clean_text(name, 300))
+    # Las iniciales con punto se conservan aunque coincidan con una particula ("A.", "E.").
+    dotted = [m.group(0) for m in _DOTTED_INITIALS_RE.finditer(text)]
+    initials = re.findall(r"[a-z]", "".join(dotted))
+    words = re.findall(r"[a-z0-9]+", _DOTTED_INITIALS_RE.sub(" ", text))
+    return initials + [w for w in words if w not in NAME_STOPWORDS]
+
+
+def _split_joined_initials(tokens: list[str], other: list[str]) -> list[str]:
+    """Separa "ja" en "j", "a" solo si el otro nombre tiene seguidas dos palabras con esas iniciales."""
+    result: list[str] = []
+    for tok in tokens:
+        spelled = 2 <= len(tok) <= 3 and tok.isalpha() and tok not in other and tok not in _NAME_PARTICLES and any(
+            all(len(w) > 1 and w not in tokens and w[0] == c for w, c in zip(other[i:i + len(tok)], tok, strict=True))
+            for i in range(len(other) - len(tok) + 1)
+        )
+        result.extend(tok if spelled else [tok])
+    return result
+
+
+def _join_compounds(tokens: list[str], other: list[str], person: bool) -> list[str]:
+    """Une tokens contiguos cuando juntos equivalen a uno del otro nombre ("Wei Ming" / "Weiming")."""
+    result = list(tokens)
+    for target in other:
+        if len(target) < 5 or target in result:
             continue
-        if allow_initial and len(tok) == 1:
-            idx = next((i for i, other in enumerate(remaining) if len(other) > 1 and other.startswith(tok)), -1)
-            if idx >= 0:
-                remaining.pop(idx)
-                matched += 1
-                used_initial = True
-    return matched, used_initial
+        for size in (2, 3):
+            for i in range(len(result) - size + 1):
+                parts = result[i:i + size]
+                if any(len(p) < 2 or p in other for p in parts):
+                    continue
+                if _token_quality("".join(parts), target, person) > 0.0:
+                    result[i:i + size] = ["".join(parts)]
+                    break
+            else:
+                continue
+            break
+    return result
+
+
+@dataclass(frozen=True)
+class _Alignment:
+    pairs: tuple[tuple[str, str, float], ...]
+    rest_a: tuple[str, ...]
+    rest_b: tuple[str, ...]
+    initials: int
+
+
+def _align(ta: Sequence[str], tb: Sequence[str], person: bool) -> _Alignment:
+    """Empareja tokens uno a uno: primero iguales, despues variantes por parecido y por ultimo iniciales."""
+    rest_a, rest_b = list(ta), list(tb)
+    pairs: list[tuple[str, str, float]] = []
+
+    def take(a: str, b: str, quality: float) -> None:
+        rest_a.remove(a)
+        rest_b.remove(b)
+        pairs.append((a, b, quality))
+
+    for tok in ta:
+        if tok in rest_b:
+            take(tok, tok, 1.0)
+    variants = sorted(
+        ((_token_quality(a, b, person), a, b) for a in rest_a for b in rest_b),
+        key=lambda item: (-item[0], *sorted(item[1:])),
+    )
+    for quality, a, b in variants:
+        if quality > 0.0 and a in rest_a and b in rest_b:
+            take(a, b, quality)
+    initials = 0
+    for a in list(rest_a):
+        match = next((b for b in rest_b if (len(a) == 1) != (len(b) == 1) and a[0] == b[0]), None)
+        if match is not None:
+            take(a, match, 1.0)
+            initials += 1
+    return _Alignment(tuple(pairs), tuple(rest_a), tuple(rest_b), initials)
 
 
 def name_similarity(name_a: str, name_b: str, kind: str = "company") -> tuple[float, str]:
-    """Similitud conservadora de nombres (0-100) y etiqueta exact/strong/partial/none."""
-    ta = name_tokens(name_a, kind)
-    tb = name_tokens(name_b, kind)
-    if not ta or not tb:
+    """Similitud conservadora de nombres (0-100) y etiqueta exact/strong/partial/none.
+
+    - `exact` (100 o 97): mismos tokens, en el mismo orden o en otro.
+    - `strong`/`partial` (>= 80): un nombre contiene al otro, admitiendo iniciales, abreviaturas,
+      compuestos y variantes de transliteracion; o coinciden tres tokens distintivos y difiere uno.
+    - < 80: solo comparten palabras genericas, o cada nombre tiene un token distintivo que contradice al otro.
+    """
+    original_a, original_b = name_tokens(name_a, kind), name_tokens(name_b, kind)
+    if not original_a or not original_b:
         return 0.0, "none"
-    joined_a = " ".join(ta)
-    joined_b = " ".join(tb)
-    if joined_a == joined_b:
+    if original_a == original_b:
         return 100.0, "exact"
-    if len(ta) == 1 and len(tb) == 1:
-        return 0.0, "none"
-    if set(ta) == set(tb):
+    if set(original_a) == set(original_b):
         return 97.0, "exact"
-    smaller, larger = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
-    if len(smaller) >= 2 or (len(smaller) == 1 and len(smaller[0]) >= 5):
-        matched, used_initial = _greedy_token_match(smaller, larger, allow_initial=True)
-        if matched == len(smaller):
-            if len(smaller) == len(larger):
-                score = 93.0 if used_initial else 91.0
-                return score, "strong"
-            ratio = len(smaller) / float(len(larger))
-            score = round(min(87.5, 80.0 + 8.0 * ratio + (1.5 if used_initial else 0.0)), 1)
-            return score, "partial"
-        if len(smaller) >= 3 and matched >= len(smaller) - 1:
-            ratio = len(smaller) / float(len(larger))
-            return round(min(84.5, 78.0 + 6.0 * ratio + (1.0 if used_initial else 0.0)), 1), "partial"
-    if len(smaller) >= 2 and min(len(t) for t in smaller) >= 3:
-        total = 0.0
-        used = [False] * len(larger)
-        for tok in smaller:
-            best = 0.0
-            best_idx = -1
-            for i, other in enumerate(larger):
-                if used[i]:
-                    continue
-                if tok == other:
-                    r = 1.0
-                elif len(tok) >= 4 and len(other) >= 4 and tok[:1] == other[:1]:
-                    r = SequenceMatcher(None, tok, other).ratio()
-                else:
-                    r = 0.0
-                if r > best:
-                    best = r
-                    best_idx = i
-            if best >= 0.85 and best_idx >= 0:
-                used[best_idx] = True
-                total += best
-            elif len(smaller) >= 3 and len(tok) >= 4:
-                total += 0.0
-            else:
-                total = 0.0
-                break
-        avg = total / len(smaller)
-        coverage = (len(smaller) / float(len(larger))) ** 0.25
-        score = round(100.0 * avg * coverage, 1)
-        if score >= 90.0:
-            return min(score, 92.0), "strong"
-        if score >= 82.0:
-            return score, "partial"
+
+    person = kind != "company"
+    ta, tb = _comparison_tokens(name_a, kind), _comparison_tokens(name_b, kind)
+    if person:
+        ta, tb = _split_joined_initials(ta, tb), _split_joined_initials(tb, ta)
+    ta, tb = _join_compounds(ta, tb, person), _join_compounds(tb, ta, person)
+    # Iguales tras normalizar: no es "exact", que en sociedades puede convertirse en hit duro.
+    if sorted(ta) == sorted(tb):
+        return 95.0, "strong"
+    if len(ta) == 1 and len(tb) == 1:
+        # Un unico token solo admite coincidencia exacta (ya comprobada).
+        return 0.0, "none"
+
+    def distinctive(tokens: Iterable[str]) -> list[str]:
+        return [t for t in tokens if person or t not in GENERIC_COMPANY_WORDS]
+
+    aligned = _align(ta, tb, person)
+    full = [p for p in aligned.pairs if len(p[0]) > 1 and len(p[1]) > 1]
+    shared = distinctive(a for a, _, _ in full)
+    if not shared:
+        return (GENERIC_ONLY_SCORE, "none") if full else (0.0, "none")
+
+    quality = sum(q for _, _, q in aligned.pairs) / len(aligned.pairs)
+    ratio = min(len(ta), len(tb)) / max(len(ta), len(tb))
+    bonus = 1.5 if aligned.initials else 0.0
+
+    if not aligned.rest_a and not aligned.rest_b:
+        if quality < 1.0:
+            score = round(min(92.0, 100.0 * quality), 1)
+        else:
+            score = 93.0 if aligned.initials else 91.0
+        return score, "strong" if score >= 90.0 else "partial"
+
+    if not aligned.rest_a or not aligned.rest_b:
+        smaller = ta if not aligned.rest_a else tb
+        if len(smaller) == 1 and len(smaller[0]) < 5:
+            return 0.0, "none"
+        score = round(min(87.5, 80.0 + 8.0 * ratio + bonus) * quality, 1)
+        return score, "partial"
+
+    # Ambos nombres tienen tokens sin pareja: hay una contradiccion.
+    if min(len(aligned.rest_a), len(aligned.rest_b)) > 1:
+        return 0.0, "none"
+    generic_conflict = not distinctive(aligned.rest_a) or not distinctive(aligned.rest_b)
+    if len(shared) >= 3 or (generic_conflict and len(shared) >= 2):
+        return round(min(84.5, 78.0 + 6.0 * ratio) * quality, 1), "partial"
+    if len(aligned.pairs) >= 2:
+        return round(CONFLICT_SCORE * quality, 1), "partial"
     return 0.0, "none"
 
 
