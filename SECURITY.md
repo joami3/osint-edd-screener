@@ -1,6 +1,6 @@
 # Seguridad
 
-Para comunicar una vulnerabilidad: [PENDIENTE: canal de contacto privado]. No abra una incidencia pública con datos personales ni detalles explotables.
+Para comunicar una vulnerabilidad de forma privada, utilice el reporte privado de GitHub desde **Security and quality → Report a vulnerability** o directamente en https://github.com/joami3/osint-edd-screener/security/advisories/new. No abra una incidencia pública con datos personales ni detalles explotables.
 
 ## Amenazas cubiertas
 
